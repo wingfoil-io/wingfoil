@@ -809,7 +809,7 @@ impl Config {
 /// of tokens, or the message-to-trade [`Ratio`]
 /// ([`Config::with_ratio`]) being spent. The per-meter counts partition
 /// `deferred` by the first hold, even if a later diff waits on the other meter.
-/// They are cumulative, not a breakdown of what is waiting now.
+/// For the slots and reasons at the latest diff, see [`Oms::held`].
 ///
 /// Payment checks the ratio before spending a trading token. Once the budget
 /// runs out, the remaining lower-priority plans wait on it without another
@@ -831,10 +831,33 @@ pub struct Pacing {
     pub waiting: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Deferral {
+/// Which meter held a request back in the payment order described by [`Pacing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deferral {
+    /// The order-rate budget ran out of tokens.
     Budget,
+    /// The message-to-trade ratio needs a fill before another place or amend.
     Ratio,
+}
+
+/// One of the requests counted by [`Pacing::waiting`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldRequest<I> {
+    /// A cancel-all waiting on its own budget. It spans all slots.
+    CancelAll,
+    /// A place, amend or cancel the last [`Oms::diff`] could not send.
+    Slot {
+        /// The instrument the request is for.
+        instrument: I,
+        /// The side of the book.
+        side: Side,
+        /// Whether to look in [`Oms::triggered`] (`true`) or [`Oms::slots`] (`false`).
+        triggered: bool,
+        /// Zero-based index into that array for this diff, independent of price rank.
+        index: usize,
+        /// The meter that held the request on this diff.
+        reason: Deferral,
+    },
 }
 
 /// One side's request, planned but not yet paid for: what [`Oms::diff`]
@@ -1237,8 +1260,8 @@ pub struct Oms<I> {
     holds: u32,
     /// The diff's scratch, kept so a diff does not allocate for it: the
     /// keys it walks, what it plans (and for which slot), the plans in the
-    /// order they are paid for, and which were. Emptied at the top of every
-    /// diff and meaningless between them.
+    /// order they are paid for, and which were. `held` reads `plans` and
+    /// `held_by` together until the next diff clears them.
     keys: Vec<Key<I>>,
     plans: Vec<(Key<I>, Side, usize, Plan<I>)>,
     by_priority: Vec<usize>,
@@ -1401,6 +1424,32 @@ impl<I: Instrument> Oms<I> {
             superseded: self.superseded,
             waiting: self.holds + self.cancel_all_pending as u32,
         }
+    }
+
+    /// Requests waiting on a meter, in [`diff`](Self::diff) walk order with
+    /// any pending cancel-all first.
+    ///
+    /// A held place still shows as [`Slot::Idle`]. Read this after the diff
+    /// to distinguish it from a slot nobody wanted. The slot and reason
+    /// reflect the last diff, even if a report has arrived since then.
+    /// A request can change meters while it waits without changing the
+    /// first-hold counts in [`Pacing`].
+    ///
+    /// Iteration scans the last diff's plans without allocating.
+    pub fn held(&self) -> impl Iterator<Item = HeldRequest<I>> + '_ {
+        let cancel_all = self.cancel_all_pending.then_some(HeldRequest::CancelAll);
+        let slots = self.plans.iter().zip(&self.held_by).filter_map(
+            |(&((instrument, half), side, index, _), &reason)| {
+                Some(HeldRequest::Slot {
+                    instrument,
+                    side,
+                    triggered: half == Half::Triggered,
+                    index,
+                    reason: reason?,
+                })
+            },
+        );
+        cancel_all.into_iter().chain(slots)
     }
 
     /// The earliest instant after `now` at which a [`diff`](Self::diff)
@@ -5016,6 +5065,7 @@ mod tests {
         let agrees = |oms: &Oms, step: &str| {
             assert_eq!(oms.pacing().waiting, waiting_by_walk(oms), "{step}");
             let pacing = oms.pacing();
+            assert_eq!(oms.held().count(), pacing.waiting as usize, "{step}");
             assert_eq!(
                 pacing.deferred,
                 pacing.deferred_by_budget + pacing.deferred_by_ratio,
@@ -5150,6 +5200,7 @@ mod tests {
         assert!(again.is_empty(), "the trading bucket is still empty");
         assert_eq!(oms.cancel_all(now(SEC + 2)), None);
         assert_eq!(oms.pacing().waiting, 3, "a cancel-all and two places");
+        assert_eq!(oms.held().next(), Some(HeldRequest::CancelAll));
         assert_eq!(oms.pacing().deferred_by_budget, 3);
         assert_eq!(oms.cancel_all(now(SEC + 3)), None);
         assert_eq!(oms.pacing().deferred_by_budget, 3, "counted once");
@@ -5161,6 +5212,7 @@ mod tests {
         let head = oms.diff(now(2 * SEC + 2), &two_ways(1, 2 * SEC + 2));
         assert_eq!(head.first(), Some(&Request::CancelAll), "{head:?}");
         assert_eq!(head.len(), 2, "{head:?}");
+        assert!(!oms.held().any(|r| r == HeldRequest::CancelAll));
     }
 
     /// a venue with no post-only rests a passive level as a plain
@@ -5268,6 +5320,33 @@ mod tests {
     }
 
     #[test]
+    fn held_distinguishes_idle_slots_on_the_plain_and_triggered_books() {
+        let mut oms = budgeted(1, 1);
+        let asks = ladder(Side::Ask, &[("0.06", "1"), ("0.07", "1")]);
+        let quote = Desired::rest(perp(), now(SEC), Side::Ask, asks);
+        let sell_stop = stop(at("0.049", "1"), "0.05", SEC);
+        assert_eq!(oms.diff(now(SEC), &[quote, sell_stop]).len(), 1);
+        assert_eq!(oms.slots(&perp(), Side::Ask)[1], Slot::Idle);
+        assert_eq!(oms.triggered(&perp(), Side::Ask)[0], Slot::Idle);
+
+        let held = |triggered, index| HeldRequest::Slot {
+            instrument: perp(),
+            side: Side::Ask,
+            triggered,
+            index,
+            reason: Deferral::Budget,
+        };
+        assert_eq!(
+            oms.held().collect::<Vec<_>>(),
+            [held(false, 1), held(true, 0)]
+        );
+        oms.diff(now(2 * SEC), &[]);
+        assert_eq!(oms.held().collect::<Vec<_>>(), [held(true, 0)]);
+        oms.diff(now(3 * SEC), &[]);
+        assert_eq!(oms.held().next(), None);
+    }
+
+    #[test]
     fn pacing_keeps_the_first_reason_when_a_wait_changes_meter() {
         let mut oms = budgeted(1, 1);
         oms.ratio = Some(RatioMeter::new(Ratio {
@@ -5290,6 +5369,16 @@ mod tests {
         assert_eq!(oms.pacing().waiting, 2);
         assert_eq!(oms.pacing().deferred_by_budget, 3);
         assert_eq!(oms.pacing().deferred_by_ratio, 0);
+        assert_eq!(
+            oms.held().collect::<Vec<_>>(),
+            [Side::Bid, Side::Ask].map(|side| HeldRequest::Slot {
+                instrument: call("61000"),
+                side,
+                triggered: false,
+                index: 0,
+                reason: Deferral::Ratio,
+            })
+        );
 
         // Old holds keep their attribution; newly wanted levels hit the ratio.
         assert!(

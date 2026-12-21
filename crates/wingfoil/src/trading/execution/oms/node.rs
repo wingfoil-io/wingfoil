@@ -1394,6 +1394,7 @@ mod tests {
 
     #[test]
     fn pacing_reports_the_meter_at_the_desireds_instant() {
+        use crate::trading::execution::oms::{Deferral, HeldRequest};
         use crate::trading::execution::rate_limit::Ratio;
 
         for ratio in [
@@ -1415,9 +1416,13 @@ mod tests {
                 ..config()
             };
             let reports = rows(&g, Vec::new());
-            let (requests, pacing) = desired.wire_oms(config, Epoch::ZERO, &reports).build();
+            let (requests, pacing, held) = desired
+                .wire_oms(config, Epoch::ZERO, &reports)
+                .reading(|oms| oms.held().collect::<Vec<_>>())
+                .build();
             let sent = requests.with_time().accumulate();
             let paced = pacing.with_time().accumulate();
+            let held = held.with_time().accumulate();
             let mut runner = g.build();
             runner
                 .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(1))
@@ -1427,6 +1432,23 @@ mod tests {
             assert_eq!(sent[0].0, t(1_000));
             assert_eq!(sent[0].1.len(), 1);
             assert_eq!(place(&sent[0].1[0]), (id(1), A, px("100")));
+            assert_eq!(
+                runner.value(&held),
+                vec![(
+                    t(1_000),
+                    vec![HeldRequest::Slot {
+                        instrument: B,
+                        side: Side::Bid,
+                        triggered: false,
+                        index: 0,
+                        reason: if ratio.is_some() {
+                            Deferral::Ratio
+                        } else {
+                            Deferral::Budget
+                        },
+                    }]
+                )]
+            );
             assert_eq!(
                 runner.value(&paced),
                 vec![(
