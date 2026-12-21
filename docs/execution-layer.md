@@ -187,6 +187,14 @@ so a plan that changed before its token arrived is dropped as superseded.
 cumulative `superseded` and current `waiting` counts. A venue's message-to-trade
 `Ratio` holds places and amends, never a cancel.
 
+**Which request is waiting?** A place that has yet to go out still shows
+as `Slot::Idle`. Use `.reading(|oms| oms.held().collect::<Vec<_>>())` to
+see what the latest diff held back. A pending `HeldRequest::CancelAll`
+comes first. Each `HeldRequest::Slot` identifies the instrument, side and
+index in `Oms::slots` or, when `triggered` is true, `Oms::triggered`.
+Its `reason` can change from `Deferral::Budget` to `Deferral::Ratio` as
+tokens refill. The first hold still counts toward `deferred_by_budget`.
+
 **Refusals.** A post-only reject is ordinary: the touch moved. The OMS holds
 the refused level until a desired with a newer `as_of` than `Placed::as_of`
 arrives, because re-sending it is the same question with the same answer; a
@@ -490,7 +498,7 @@ module path, as in `use wingfoil::trading::execution::oms::OmsLoopOps;`.
 | `execution::edge` | `Request`, `Report`, `Amend`, `Ack`, `Reject`, `Account`, `Holdings`, `Held`, `Cashflow`, `MmpTrip`, `TradingState` |
 | `execution::order` | `Order`, `Fill`, `OrderKind`, `TimeInForce`, `Trigger`, `ClientOrderId`, `Epoch`, `Instrument` |
 | `execution::exec_id` | `ExecId`, `VenueId` |
-| `execution::oms` | `Oms`, `Desired`, `Ladder`, `Intent`, `Config`, `Passive`, `Lifetime`, `Slot`, `Pacing`, `OmsLoopOps`, `OmsLoop`, `OmsOps` |
+| `execution::oms` | `Oms`, `Desired`, `Ladder`, `Intent`, `Config`, `Passive`, `Lifetime`, `Slot`, `Pacing`, `HeldRequest`, `Deferral`, `OmsLoopOps`, `OmsLoop`, `OmsOps` |
 | `execution::rate_limit` | `OrderRate`, `Terms`, `Ratio`, `Bucket` |
 | `execution::algo` | `Parent`, `Style`, `Progress`, `Algos`, `AlgoOps` |
 | `execution::venue` | `Venue`, `Session` |
