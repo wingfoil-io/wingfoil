@@ -1394,7 +1394,7 @@ mod tests {
 
     #[test]
     fn pacing_reports_the_meter_at_the_desireds_instant() {
-        use crate::trading::execution::oms::{Deferral, HeldRequest};
+        use crate::trading::execution::oms::{Deferral, HeldKind, HeldRequest};
         use crate::trading::execution::rate_limit::Ratio;
 
         for ratio in [
@@ -1441,6 +1441,7 @@ mod tests {
                         side: Side::Bid,
                         triggered: false,
                         index: 0,
+                        kind: HeldKind::Place,
                         reason: if ratio.is_some() {
                             Deferral::Ratio
                         } else {

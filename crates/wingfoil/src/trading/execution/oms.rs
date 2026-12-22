@@ -840,6 +840,17 @@ pub enum Deferral {
     Ratio,
 }
 
+/// What the last [`Oms::diff`] wanted to send for a [`HeldRequest::Slot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldKind {
+    /// Open a new order.
+    Place,
+    /// Change a resting order.
+    Amend,
+    /// Pull a resting order.
+    Cancel,
+}
+
 /// One of the requests counted by [`Pacing::waiting`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeldRequest<I> {
@@ -855,6 +866,8 @@ pub enum HeldRequest<I> {
         triggered: bool,
         /// Zero-based index into that array for this diff, independent of price rank.
         index: usize,
+        /// The operation waiting on this slot.
+        kind: HeldKind,
         /// The meter that held the request on this diff.
         reason: Deferral,
     },
@@ -882,6 +895,14 @@ enum Plan<I> {
 }
 
 impl<I> Plan<I> {
+    const fn kind(&self) -> HeldKind {
+        match self {
+            Plan::Place { .. } => HeldKind::Place,
+            Plan::Amend(..) => HeldKind::Amend,
+            Plan::Cancel(_) => HeldKind::Cancel,
+        }
+    }
+
     /// Who is paid first when the tokens are short: what takes risk off
     /// before what puts it on.
     const fn priority(&self) -> u8 {
@@ -1430,8 +1451,9 @@ impl<I: Instrument> Oms<I> {
     /// any pending cancel-all first.
     ///
     /// A held place still shows as [`Slot::Idle`]. Read this after the diff
-    /// to distinguish it from a slot nobody wanted. The slot and reason
-    /// reflect the last diff, even if a report has arrived since then.
+    /// to distinguish it from a slot nobody wanted. On a [`Slot::Working`]
+    /// order, [`HeldKind`] distinguishes an amend from a cancel. The slot,
+    /// kind and reason reflect the last diff, even after a report arrives.
     /// A request can change meters while it waits without changing the
     /// first-hold counts in [`Pacing`].
     ///
@@ -1439,13 +1461,15 @@ impl<I: Instrument> Oms<I> {
     pub fn held(&self) -> impl Iterator<Item = HeldRequest<I>> + '_ {
         let cancel_all = self.cancel_all_pending.then_some(HeldRequest::CancelAll);
         let slots = self.plans.iter().zip(&self.held_by).filter_map(
-            |(&((instrument, half), side, index, _), &reason)| {
+            |(&((instrument, half), side, index, ref plan), &reason)| {
+                let reason = reason?;
                 Some(HeldRequest::Slot {
                     instrument,
                     side,
                     triggered: half == Half::Triggered,
                     index,
-                    reason: reason?,
+                    kind: plan.kind(),
+                    reason,
                 })
             },
         );
@@ -5334,6 +5358,7 @@ mod tests {
             side: Side::Ask,
             triggered,
             index,
+            kind: HeldKind::Place,
             reason: Deferral::Budget,
         };
         assert_eq!(
@@ -5343,6 +5368,35 @@ mod tests {
         oms.diff(now(2 * SEC), &[]);
         assert_eq!(oms.held().collect::<Vec<_>>(), [held(true, 0)]);
         oms.diff(now(3 * SEC), &[]);
+        assert_eq!(oms.held().next(), None);
+    }
+
+    #[test]
+    fn held_tracks_an_amend_superseded_by_a_cancel_on_the_same_slot() {
+        let mut oms = budgeted(1, 1);
+        let bid = |t, price| Desired::rest(perp(), now(t), Side::Bid, Ladder::one(at(price, "1")));
+        let placed = oms.diff(now(1_000), &[bid(1_000, "100")]);
+        let id = placed[0].order().unwrap();
+        oms.apply(&[ack(id)]);
+
+        let held = |kind| HeldRequest::Slot {
+            instrument: perp(),
+            side: Side::Bid,
+            triggered: false,
+            index: 0,
+            kind,
+            reason: Deferral::Budget,
+        };
+        assert!(oms.diff(now(1_002), &[bid(1_002, "101")]).is_empty());
+        assert_eq!(oms.held().collect::<Vec<_>>(), [held(HeldKind::Amend)]);
+
+        // The slot is still working, but the strategy now wants it gone.
+        let withdraw = Desired::nothing(perp(), now(1_003));
+        assert!(oms.diff(now(1_003), &[withdraw]).is_empty());
+        assert_eq!(oms.held().collect::<Vec<_>>(), [held(HeldKind::Cancel)]);
+
+        let sent = oms.diff(now(1_000 + SEC), &[]);
+        assert_eq!(sent.as_slice(), &[Request::Cancel(id)]);
         assert_eq!(oms.held().next(), None);
     }
 
@@ -5376,6 +5430,7 @@ mod tests {
                 side,
                 triggered: false,
                 index: 0,
+                kind: HeldKind::Place,
                 reason: Deferral::Ratio,
             })
         );
