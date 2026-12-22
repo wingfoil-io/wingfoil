@@ -192,6 +192,9 @@ as `Slot::Idle`. Use `.reading(|oms| oms.held().collect::<Vec<_>>())` to
 see what the latest diff held back. A pending `HeldRequest::CancelAll`
 comes first. Each `HeldRequest::Slot` identifies the instrument, side and
 index in `Oms::slots` or, when `triggered` is true, `Oms::triggered`.
+Its `kind` is `HeldKind::Place`, `HeldKind::Amend` or `HeldKind::Cancel`.
+For example, if you withdraw a bid while a price change waits for a token,
+the next diff shows `Cancel` in place of `Amend` on the same `Slot::Working`.
 Its `reason` can change from `Deferral::Budget` to `Deferral::Ratio` as
 tokens refill. The first hold still counts toward `deferred_by_budget`.
 
@@ -498,7 +501,7 @@ module path, as in `use wingfoil::trading::execution::oms::OmsLoopOps;`.
 | `execution::edge` | `Request`, `Report`, `Amend`, `Ack`, `Reject`, `Account`, `Holdings`, `Held`, `Cashflow`, `MmpTrip`, `TradingState` |
 | `execution::order` | `Order`, `Fill`, `OrderKind`, `TimeInForce`, `Trigger`, `ClientOrderId`, `Epoch`, `Instrument` |
 | `execution::exec_id` | `ExecId`, `VenueId` |
-| `execution::oms` | `Oms`, `Desired`, `Ladder`, `Intent`, `Config`, `Passive`, `Lifetime`, `Slot`, `Pacing`, `HeldRequest`, `Deferral`, `OmsLoopOps`, `OmsLoop`, `OmsOps` |
+| `execution::oms` | `Oms`, `Desired`, `Ladder`, `Intent`, `Config`, `Passive`, `Lifetime`, `Slot`, `Pacing`, `HeldRequest`, `HeldKind`, `Deferral`, `OmsLoopOps`, `OmsLoop`, `OmsOps` |
 | `execution::rate_limit` | `OrderRate`, `Terms`, `Ratio`, `Bucket` |
 | `execution::algo` | `Parent`, `Style`, `Progress`, `Algos`, `AlgoOps` |
 | `execution::venue` | `Venue`, `Session` |
