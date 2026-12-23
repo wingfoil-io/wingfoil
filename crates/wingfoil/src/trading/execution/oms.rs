@@ -1147,6 +1147,8 @@ struct Entry<I> {
     /// The last [`Desired`] seen for this instrument. Its `as_of` is what
     /// [`Config::max_desired_age`] is measured against.
     desired: Desired<I>,
+    /// Whether this key has already appeared in the burst being merged.
+    seen_in_burst: bool,
     /// The engine time the last crossing order on this instrument was sent,
     /// which [`Config::retake`] is measured from.
     crossed: Option<NanoTime>,
@@ -1242,6 +1244,7 @@ pub struct Oms<I> {
     adjusted: u64,
     unrouted: u64,
     stale: u64,
+    coalesced: u64,
     cancel_all_refused: u64,
     /// Place, amend and cancel, at the budget.
     trading: Bucket,
@@ -1319,6 +1322,7 @@ impl<I: Instrument> Oms<I> {
             refused: 0,
             rejected: 0,
             stale: 0,
+            coalesced: 0,
             adjusted: 0,
             unrouted: 0,
             cancel_all_refused: 0,
@@ -1560,6 +1564,17 @@ impl<I: Instrument> Oms<I> {
     /// which is the rate that says it is stuck — and logged once per OMS.
     pub const fn stale(&self) -> u64 {
         self.stale
+    }
+
+    /// Extra desireds merged within bursts since the OMS was made.
+    ///
+    /// Five reprices of one instrument in one [`diff`](Self::diff) add four,
+    /// regardless of which `as_of` wins. Plain and triggered decisions count
+    /// separately. A decision pulled by a prior cancel-all never enters the
+    /// merge. This happens before any request can wait on a meter or count
+    /// towards [`Pacing::superseded`].
+    pub const fn coalesced(&self) -> u64 {
+        self.coalesced
     }
 
     /// Apply a burst of reports, in order.
@@ -2018,6 +2033,10 @@ impl<I: Instrument> Oms<I> {
             }
             let key = (want.instrument, Half::of(want.intent));
             let entry = self.entries.entry(key).or_default();
+            if entry.seen_in_burst {
+                self.coalesced += 1;
+            }
+            entry.seen_in_burst = true;
             // The later decision wins, whatever order the burst arrived in.
             let later = if clamped {
                 entry.desired.as_of < want.as_of
@@ -2065,7 +2084,10 @@ impl<I: Instrument> Oms<I> {
         by_priority.clear();
         held_by.clear();
         wanting.clear();
-        keys.extend(self.entries.keys().copied());
+        keys.extend(self.entries.iter_mut().map(|(&key, entry)| {
+            entry.seen_in_burst = false;
+            key
+        }));
 
         for &key in &keys {
             // Whether either side wants anything, as the plan found it: the
@@ -3762,6 +3784,26 @@ mod tests {
         };
         assert_eq!(order.price, Some(px("0.04")));
         assert_eq!(oms.stale(), 0);
+        assert_eq!(oms.coalesced(), 1);
+    }
+
+    #[test]
+    fn coalescing_counts_each_book_separately_and_starts_over_each_diff() {
+        let mut oms = oms();
+        let t = now(1_000);
+        assert_eq!(oms.cancel_all(t), Some(Request::CancelAll));
+        let old = Desired::nothing(perp(), now(999));
+        let cross = Desired::cross(perp(), t, Side::Bid, at("100", "1"));
+        let stop = stop(at("90", "1"), "95", 1_000);
+        assert_eq!(oms.diff(t, &[old, cross, stop]).len(), 2);
+        assert_eq!(oms.coalesced(), 0);
+
+        // A separate burst, even at the same engine time.
+        let plain = Desired::nothing(perp(), t);
+        let triggered = Desired::no_trigger(perp(), t);
+        assert!(oms.diff(t, &[cross, stop, plain, triggered]).is_empty());
+        assert_eq!(oms.coalesced(), 2);
+        assert_eq!(oms.pacing(), Pacing::default());
     }
 
     /// The first move of a kill switch. Nothing is wanted
