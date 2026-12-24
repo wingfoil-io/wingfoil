@@ -15,6 +15,9 @@
 //!
 //! [`wingfoil::NanoTime`]: crate::NanoTime
 
+mod affinity;
+pub use affinity::pin_current_thread;
+
 pub mod burst;
 pub mod kernel;
 pub mod latency;

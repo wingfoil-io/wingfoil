@@ -228,8 +228,7 @@ fluvio-controlplane-metadata = { version = "0.50.1", optional = true }
 rusteron-client = { version = "0.1", optional = true }
 rusteron-media-driver = { version = "0.1", optional = true }
 aeron-rs = { version = "0.1", optional = true }
-# Used only by the aeron integration tests, to run the media-driver container as
-# the current uid/gid so the CNC file stays writable by the test process.
+# The Aeron integration tests need getuid/getgid even on non-Linux hosts.
 libc = { workspace = true, optional = true }
 # `iceoryx2` feature: zero-copy inter-process (and intra-process) publish/
 # subscribe over shared memory. Pure Rust — no native toolchain — and, like the
@@ -365,6 +364,10 @@ criterion = { workspace = true, optional = true }
 [target.'cfg(windows)'.dependencies]
 rdkafka = { workspace = true, features = ["cmake-build"], optional = true }
 
+# The runtime uses sched_setaffinity on Linux, independently of the adapters.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 # Installs the repo's git hooks from `.cargo-husky/hooks/` (pre-commit: fmt +
 # clippy; pre-push: build + test). Moved here from `legacy/wingfoil` when the
@@ -402,11 +405,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # order book the example replays LOBSTER messages through. Version mirrors the
 # legacy `wingfoil` crate's dev-dependency, so the two ports stay value-identical.
 lobster = "0.7.0"
-# Used only by the `trading_e2e` example's `WINGFOIL_PIN_GRAPH` core pinning
-# (`sched_setaffinity`). Legacy carries the same dev-dependency for the same
-# reason. `libc` is also an *optional* [dependencies] entry above, enabled by
-# `aeron-integration-test`; the two entries are independent.
-libc = { workspace = true }
 
 [features]
 default = []
