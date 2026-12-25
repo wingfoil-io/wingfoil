@@ -1,0 +1,36 @@
+name: Build Python adapter bindings
+description: Install a test venv in crates/wingfoil-python with the requested adapter features.
+
+inputs:
+  features:
+    description: Comma-separated adapter features for wingfoil-python
+    required: true
+  extra-package:
+    description: Optional Python dependency for the integration tests
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.11"
+        cache: "pip"
+        cache-dependency-path: crates/wingfoil-python/pyproject.toml
+
+    - name: Install patchelf
+      shell: bash
+      run: sudo apt-get install -y patchelf
+
+    - name: Build the Python bindings
+      shell: bash
+      working-directory: crates/wingfoil-python
+      env:
+        FEATURES: ${{ inputs.features }}
+        EXTRA_PACKAGE: ${{ inputs.extra-package }}
+      run: |
+        python -m venv .venv
+        .venv/bin/pip install maturin pytest ${EXTRA_PACKAGE:+"$EXTRA_PACKAGE"}
+        # -F replaces the portable wheel's feature list, including extension-module.
+        .venv/bin/maturin develop -F "extension-module,${FEATURES:?missing adapter features}"

@@ -7,6 +7,7 @@ on:
     branches: [ "main" ]
     paths:
       - '.github/workflows/aeron-integration.yml'
+      - '.github/actions/build-python-adapter/**'
       - 'crates/wingfoil/src/adapters/aeron/**'
       - 'crates/wingfoil/tests/aeron_adapter.rs'
       - 'crates/wingfoil/tests/aeron_integration.rs'
@@ -16,6 +17,7 @@ on:
     branches: [ "main" ]
     paths:
       - '.github/workflows/aeron-integration.yml'
+      - '.github/actions/build-python-adapter/**'
       - 'crates/wingfoil/src/adapters/aeron/**'
       - 'crates/wingfoil/tests/aeron_adapter.rs'
       - 'crates/wingfoil/tests/aeron_integration.rs'
@@ -135,23 +137,10 @@ jobs:
           test -f /dev/shm/aeron-python/cnc.dat \
             || (echo "aeronmd never created its CNC file" && exit 1)
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Build the Python bindings
+        uses: ./.github/actions/build-python-adapter
         with:
-          python-version: "3.11"
-          cache: "pip"
-          cache-dependency-path: crates/wingfoil-python/pyproject.toml
-
-      - name: Install patchelf
-        # maturin uses it to build the extension module on Linux.
-        run: sudo apt-get install -y patchelf
-
-      - name: Build the Python bindings with the aeron feature
-        working-directory: crates/wingfoil-python
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install maturin pytest
-          .venv/bin/maturin develop -F extension-module,aeron
+          features: aeron
 
       # `test_aeron.py` skips itself when the module lacks the aeron surface, and
       # an all-skipped run still exits 0 — so assert the feature is actually in
