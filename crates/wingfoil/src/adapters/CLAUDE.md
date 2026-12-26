@@ -43,7 +43,7 @@ adapter: Claude Code loads a nested `CLAUDE.md` only when it reads a file
 | [redis](redis/CLAUDE.md) | `redis/` | `redis` | yes |
 | [statistics](statistics/CLAUDE.md) | `statistics/` | `statistics` | yes (same path) |
 | [web](web/CLAUDE.md) | `web/` | `web` (+ `web-tls`) | yes |
-| [ws](ws/CLAUDE.md) | `ws/` | `ws` (+ `ws-tls`) | **wingfoil-only** |
+| [ws](ws/CLAUDE.md) | `ws/` | `ws` (+ `ws-tls`, `ws-record`) | **wingfoil-only** |
 | [zmq](zmq/CLAUDE.md) | `zmq/` | `zmq` | yes |
 
 `common.rs` is not an adapter: it holds the shared `Sym`/`SymbolInterner` and

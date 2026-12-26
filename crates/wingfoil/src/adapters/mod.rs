@@ -127,7 +127,9 @@
 //!   ([`WsSinkOps::ws_send`](ws::WsSinkOps::ws_send)), plus a recording tap over
 //!   the whole session ([`ws_connect_tapped`](ws::ws_connect_tapped)), behind the
 //!   `ws` feature (`wss://` needs `ws-tls`). It is the transport half that
-//!   [`market`]-normalising venue adapters build on; realtime-only.
+//!   [`market`]-normalising venue adapters build on; realtime-only. Its `record`
+//!   submodule (`ws-record`) writes a tapped session to disk and replays it
+//!   historically.
 
 #[cfg(any(feature = "aeron", feature = "aeron-rs"))]
 pub mod aeron;

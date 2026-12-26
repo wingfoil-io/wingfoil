@@ -879,6 +879,31 @@ A live-only adapter can still be backtested if its traffic can be recorded.
 - **Test order and times on a scripted historical session** (`g.replay` of
   `Item`s into the tap node); use the live socket only for what needs one.
 
+**The other half is a replay that hands back the same parts** as the live
+factory. `ws::record` is the reference:
+
+- **Write an adapter that sits on `ws` as a constructor from the connection's
+  three parts** (frames, status, sender: `WsTappedConnection`), and have the
+  socket-backed constructor connect and call it. Then `Opened::replay(&g)` drives
+  it with no second code path. An adapter whose only constructor takes a URL
+  cannot be backtested from a recording.
+- **Feed the replay through the same demux as the live source.** Replay the
+  multiplexed `Item`s and split them with the same ops, instead of building the
+  output streams separately, or same-cycle ordering will drift.
+- **Give the replay an outbound half that discards**, but still reports to a tap.
+  Re-recording a replay and comparing the two recordings is the strongest test
+  there is of a graph's sends.
+- **Check the run mode in the deferred `setup`**
+  (`source_at_start_with_params` passes it) and spawn the reader there too, over
+  a bounded channel. Route a panic in the reader to `send_error`: a thread that
+  just stops must not look like the end of the data.
+- **Version the format in the header of every file**, refuse a version you do not
+  know, and say in the docs what a replay does *not* reproduce. Timers are always
+  on that list.
+- **Drain the client's frames before a test server closes its socket.** Closing
+  with unread data sends a reset, and the client can lose the last frames it was
+  sent.
+
 ## 9. Pure-compute adapters (custom `Op`s)
 
 For a compute library (forecasting, analytics, codecs) there is no I/O edge —

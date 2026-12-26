@@ -32,8 +32,9 @@
 //!
 //! A live socket has no historical timeline to replay, so both factories
 //! **reject [`RunMode::HistoricalFrom`] at wiring** (register B2) rather than
-//! deadlocking the run. Record the session through a [`WsTap`] and replay
-//! *that* for a deterministic backtest.
+//! deadlocking the run. For a deterministic backtest, record a session and replay
+//! the recording: the `record` submodule (feature `ws-record`) does both, through
+//! the [`WsTap`] below.
 //!
 //! # The connection loop
 //!
@@ -99,8 +100,9 @@
 //! down. [`ws_connect_tapped`] takes a [`WsTap`] — a callback handed every
 //! [`WsTapEvent`] with the engine time ([`Ctx::time`]) of the cycle it happened
 //! in: each frame received, each frame sent, and each [`WsStatus`] transition.
-//! This module only observes; the recording format and the replay source are the
-//! caller's.
+//! This module only observes. The `record` submodule (feature `ws-record`) is a
+//! tap that writes what it sees to disk, and the source that replays it; a caller
+//! with a format of its own can write another.
 //!
 //! **It runs on the graph, not on the socket task.** The times are therefore the
 //! clock a replay runs on, not a wall-clock read taken near the socket, and a tap
@@ -243,6 +245,9 @@
 //! # Ok(())
 //! # }
 //! ```
+
+#[cfg(feature = "ws-record")]
+pub mod record;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -781,8 +786,18 @@ impl WsTap {
 /// ```
 #[derive(Clone)]
 pub struct WsTappedSender {
-    sender: WsSender,
+    outbound: Outbound,
     tap: Rc<RefCell<WsTap>>,
+}
+
+/// Where a [`WsTappedSender`]'s frames go once the tap has been told.
+#[derive(Clone)]
+enum Outbound {
+    /// Out over the socket.
+    Socket(WsSender),
+    /// Nowhere: the connection is a replayed recording.
+    #[cfg(feature = "ws-record")]
+    Discard,
 }
 
 impl WsTappedSender {
@@ -797,7 +812,11 @@ impl WsTappedSender {
     /// was sent; or if the tap itself fails.
     pub fn send(&self, ctx: &Ctx<'_>, message: impl Into<WsMessage>) -> Result<()> {
         let message = message.into();
-        self.sender.send(message.clone())?;
+        match &self.outbound {
+            Outbound::Socket(sender) => sender.send(message.clone())?,
+            #[cfg(feature = "ws-record")]
+            Outbound::Discard => {}
+        }
         self.tap.borrow_mut().event(
             ctx.time(),
             WsTapEvent::Message(WsDirection::Outbound, &message),
@@ -928,13 +947,36 @@ pub fn ws_connect_tapped(
     tap: WsTap,
 ) -> Result<WsTappedConnection> {
     let (items, sender) = ws_items(g, run_mode, config.into())?;
+    Ok(tapped_connection(g, &items, Outbound::Socket(sender), tap))
+}
+
+/// A [`WsTappedConnection`] over recorded items instead of a socket. What the
+/// graph sends goes to `tap` and no further.
+#[cfg(feature = "ws-record")]
+fn replayed_connection(
+    g: &GraphBuilder,
+    items: &Stream<Burst<WsItem>>,
+    tap: WsTap,
+) -> WsTappedConnection {
+    tapped_connection(g, items, Outbound::Discard, tap)
+}
+
+/// Split `items` into a connection with `tap` on it. Live and replayed
+/// connections share this, so a replay cannot differ in how frames, transitions
+/// and sends are ordered.
+fn tapped_connection(
+    g: &GraphBuilder,
+    items: &Stream<Burst<WsItem>>,
+    outbound: Outbound,
+    tap: WsTap,
+) -> WsTappedConnection {
     let tap = Rc::new(RefCell::new(tap));
-    tap_items(g, &items, tap.clone());
-    Ok(WsTappedConnection {
+    tap_items(g, items, tap.clone());
+    WsTappedConnection {
         messages: items.ws_messages(),
         status: items.ws_status(),
-        sender: WsTappedSender { sender, tap },
-    })
+        sender: WsTappedSender { outbound, tap },
+    }
 }
 
 /// The multiplexed source every factory is built on.
@@ -947,8 +989,8 @@ fn ws_items(
         anyhow::bail!(
             "ws: RunMode::HistoricalFrom is unsupported — a WebSocket is a \
              live, unbounded, wall-clock-stamped stream with no historical \
-             timeline to replay; run it under RunMode::RealTime, or record its \
-             frames and replay the recording"
+             timeline to replay; run it under RunMode::RealTime, or record it \
+             and replay the recording (the `ws-record` feature)"
         );
     }
     if config.url.starts_with("wss://") && !cfg!(feature = "ws-tls") {
@@ -1447,7 +1489,7 @@ mod tests {
         let tap = Rc::new(RefCell::new(tap));
         tap_items(&g, &items, tap.clone());
         let sender = WsTappedSender {
-            sender: WsSender { tx },
+            outbound: Outbound::Socket(WsSender { tx }),
             tap,
         };
         items
