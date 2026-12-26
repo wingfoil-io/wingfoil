@@ -49,7 +49,7 @@
 //! # Deviations
 //!
 //! There is no legacy `py_ws.rs` — the Rust adapter is wingfoil-only, so this
-//! binding has no parity oracle. Two departures from the conventions the other
+//! binding has no parity oracle. Three departures from the conventions the other
 //! bindings set are deliberate:
 //!
 //! 1. **Status is a `dict`, not a string.** `aeron`'s `AeronStatus` erases to a
@@ -63,6 +63,8 @@
 //!    handle-receiver form. `ws_sub` — the common, frames-only case — *is*
 //!    macro-generated, following the `fix` precedent that a binding may mix the
 //!    two rather than hand-write the whole module.
+//! 3. **`ws_connect_tapped` is not bound** (register D31): its tap and redaction
+//!    hook would be Python callables run per frame on the graph thread.
 //!
 //! The run mode is an argument (`realtime`), as everywhere else: the Rust
 //! factories reject a historical run at wiring, and a Python `Graph` does not
