@@ -34,7 +34,7 @@ sources and sinks in a line.
 > [release notes](docs/release-notes/9.0.0.md) and the
 > [migration guide](docs/migration.md).
 
-There are 59 runnable example targets (54 directories) under
+There are 60 runnable example targets (55 directories) under
 [`crates/wingfoil/examples/`](crates/wingfoil/examples/).
 
 
@@ -409,6 +409,7 @@ the service to start and the command to run.
 | [`aeron`](crates/wingfoil/examples/adapters/aeron/) | Low-latency Aeron UDP/IPC transport — publish and subscribe over `aeron:ipc`. |
 | [`web`](crates/wingfoil/examples/adapters/web/) | Stream a synthetic mid-price to a browser over WebSocket, and take UI events back in. |
 | [`ws`](crates/wingfoil/examples/adapters/ws/) | A reconnecting WebSocket *client* feeding a graph — the transport half of a venue adapter. |
+| [`ws_record`](crates/wingfoil/examples/adapters/ws_record/) | A live WebSocket session recorded to disk and replayed as a historical run through the same graph. |
 | [`prometheus`](crates/wingfoil/examples/adapters/prometheus/) | Serve `GET /metrics` in the Prometheus text format for a scraper or Grafana. |
 | [`otlp`](crates/wingfoil/examples/adapters/otlp/) | Push stream values to an OpenTelemetry backend over OTLP. |
 | [`telemetry`](crates/wingfoil/examples/adapters/telemetry/) | The two exporters side by side — pull-based scraping vs push — with a Grafana stack. |

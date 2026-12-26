@@ -194,6 +194,13 @@ tower-http = { version = "0.6", features = ["fs"], optional = true }
 # 0.29, matching what `axum 0.8` pulls in transitively. At 0.24 the tree
 # compiled two full WebSocket stacks (and two `tungstenite`s) side by side.
 tokio-tungstenite = { version = "0.29", optional = true }
+# `ws-record` feature: segment compression. The same 0.14 line `parquet` already
+# pulls in, so no new crate. No default features: they are a legacy-format
+# decoder, a dictionary builder and array impls we do not need.
+zstd = { version = "0.14", default-features = false, optional = true }
+# The recording manifest, whose `ext` is the caller's own JSON. Off unless
+# `ws-record` is on; the dev-dependency below is a separate entry.
+serde_json = { workspace = true, optional = true }
 wingfoil-wire-types = { path = "../wingfoil-wire-types", version = "9.0.0", optional = true }
 # web adapter — TLS (rustls) support; gated behind the `web-tls` feature.
 # `rustls` itself is already an optional dependency above (shared with `fix`).
@@ -228,8 +235,9 @@ fluvio-controlplane-metadata = { version = "0.50.1", optional = true }
 rusteron-client = { version = "0.1", optional = true }
 rusteron-media-driver = { version = "0.1", optional = true }
 aeron-rs = { version = "0.1", optional = true }
-# Used only by the aeron integration tests, to run the media-driver container as
-# the current uid/gid so the CNC file stays writable by the test process.
+# Used by the aeron integration tests, to run the media-driver container as the
+# current uid/gid so the CNC file stays writable by the test process, and by
+# `ws-record`, for the `flock` that keeps two recorders out of one directory.
 libc = { workspace = true, optional = true }
 # `iceoryx2` feature: zero-copy inter-process (and intra-process) publish/
 # subscribe over shared memory. Pure Rust — no native toolchain — and, like the
@@ -405,7 +413,7 @@ lobster = "0.7.0"
 # Used only by the `trading_e2e` example's `WINGFOIL_PIN_GRAPH` core pinning
 # (`sched_setaffinity`). Legacy carries the same dev-dependency for the same
 # reason. `libc` is also an *optional* [dependencies] entry above, enabled by
-# `aeron-integration-test`; the two entries are independent.
+# `aeron-integration-test` and `ws-record`; the two entries are independent.
 libc = { workspace = true }
 
 [features]
@@ -484,6 +492,17 @@ ws-tls = [
     "ws",
     "tokio-tungstenite/rustls-tls-webpki-roots",
     "dep:rustls",
+]
+# Record a tapped `ws` session to disk and replay it historically
+# (`adapters::ws::record`). Separate from `ws` because a plain client has no use
+# for a compressor or a JSON dependency. Adds no crate to the tree that
+# `parquet` did not.
+ws-record = [
+    "ws",
+    "dep:zstd",
+    "dep:serde_json",
+    "dep:thiserror",
+    "dep:libc",
 ]
 etcd = ["dep:etcd-client", "dep:async-stream", "async"]
 etcd-integration-test = ["etcd", "dep:testcontainers"]
@@ -904,6 +923,11 @@ required-features = ["csv"]
 name = "ws_adapter"
 path = "examples/adapters/ws/main.rs"
 required-features = ["ws"]
+
+[[example]]
+name = "ws_record"
+path = "examples/adapters/ws_record/main.rs"
+required-features = ["ws-record"]
 
 # The lines replay source is behind `async` (lazy `produce_async` +
 # `buffer_size` replay, like csv); the example uses it, so it requires the feature.

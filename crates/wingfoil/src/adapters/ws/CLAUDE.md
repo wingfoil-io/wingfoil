@@ -1,7 +1,8 @@
 # ws adapter (wingfoil)
 
-`src/adapters/ws/mod.rs`, features `ws` (+ `ws-tls` for `wss://`). **No legacy
-twin** — wingfoil-only, like `lines` and `market`.
+`src/adapters/ws/mod.rs`, features `ws` (+ `ws-tls` for `wss://`, + `ws-record`
+for the `record/` submodule). **No legacy twin** — wingfoil-only, like `lines`
+and `market`.
 
 A reconnecting WebSocket **client** transport. Not to be confused with
 [`web`](../web/CLAUDE.md), which is the WebSocket *server* a browser connects
@@ -34,13 +35,17 @@ transport half of the story whose vocabulary half is
 | `WsStatus` | value | `Disconnected` (default) / `Connected` / `Reconnecting { attempt }` / `Failed` |
 | `WsSender::send()` | handle | non-blocking queue push; safe from a cycle or any thread |
 | `WsSinkOps::ws_send(&sender)` | sink trait | on `Stream<Burst<WsMessage>>` **and** `Stream<WsMessage>` |
+| `record::Recorder::new(dir)` + `.describing(Manifest)` + `.tap()` | recorder | `ws-record`. `.close()` after the run |
+| `record::Replay::new(dir)` + `.between()` / `.tail()` + `.open()` | replay | `ws-record`. `Opened::replay(&g)` gives a `WsTappedConnection`; run under `opened.run_mode()` / `.run_for()` |
+| `record::Session::{record, replay}(dir)` + `.connect(&g, cfg, redact)` | both | `ws-record`. One switch between the two above |
+| `record::Captures::lock(root)` + `.open(&manifest, now)` | recorder | `ws-record`. Starts a new directory when the newest cannot be continued |
 | `WsItem` / `WsItemOps` | plumbing | the multiplexed item and its demux; public only because the ops are |
 
 ## What to know before changing it
 
 - **Realtime only.** Every factory rejects `RunMode::HistoricalFrom` at wiring
   (register B2). A live socket has no historical timeline; record the
-  session through the tap and replay the recording for a backtest.
+  session and replay the recording (`record/`) for a backtest.
 - **Wiring validates, `start()` connects.** The URL scheme, the TLS feature and
   the run mode are checked at wiring and return `Err`. A *connection* failure is
   not a wiring error — it is retried per `WsBackoff`.
@@ -101,6 +106,17 @@ transport half of the story whose vocabulary half is
   the connection task sends those and a replay does not need them. Nor does it
   reliably see `Failed`: the realtime channel receiver drops the burst it was
   building when it drains the error right behind it.
+- **`record/` replays `WsItem`s through the same `tapped_connection`** the live
+  factory ends in, so ordering between frames, transitions and sends cannot
+  differ between the two. Do not wire the replay's streams separately. Its sender
+  is the same type with nothing behind it (`Outbound::Discard`).
+- **`record/`'s on-disk format is a contract** with files already written. The
+  kind bytes and the header are pinned by `codec.rs` tests; change them only by
+  adding a `FormatVersion`. `segments.rs` states the hole rule, and the recorder
+  enforces it on writing so that a replay never has to refuse what it wrote.
+- **The recorder knows no protocol.** Secrets are the caller's `WsTap::redact`;
+  protocol facts a replay needs go in `Manifest::ext`. Do not add a field to
+  `Manifest` that only means something for one kind of feed.
 - **The idle timeout is not optional in practice.** Venues routinely stop
   sending without closing the TCP connection, and no socket-level error will
   ever tell you. `idle_timeout` is the only thing that notices.
@@ -138,7 +154,8 @@ Three worth flagging here because they depart from `/new-adapter`:
 2. **`WsItem` and `WsItemOps` are public** although they are plumbing. The
    `#[op(build = …)]` impls are public, so their input type cannot be private.
    No factory returns a `WsItem`.
-3. **The tap has no Python binding** (register D31).
+3. **The tap has no Python binding** (register D31), and neither has `record`
+   (D32).
 
 ## Tests
 
@@ -164,13 +181,24 @@ Tier 1 only — the loopback server is started by the test file.
   backlog, appended after the static list, and not rendered for a connect that
   never completed).
 
-The socket tests assert **values, not tick times**: a realtime-only source
-stamps wall-clock reads, so there is nothing deterministic to assert about its
-timestamps. The historical-determinism convention applies to replay sources.
+- `src/adapters/ws/record/*.rs` `mod tests` — the codec byte for byte, segment
+  names and the hole rule, the recorder's rotation, flushing, locking and refusals,
+  the manifest, and `Captures`.
+- `tests/ws_record_adapter.rs`, `#![cfg(feature = "ws-record")]` — **a live
+  session against a loopback server and its replay computing and sending the same
+  things at the same times**, then exact values and times over recordings written
+  by hand: bursts, reconnects, an hour boundary, windows, tails, tears, holes,
+  damage, unknown versions.
+
+The `ws_adapter` socket tests assert **values, not tick times**: a realtime-only
+source stamps wall-clock reads, so there is nothing deterministic to assert about
+its timestamps. The historical-determinism convention applies to replay sources.
 
 ```bash
 cargo test -p wingfoil --features ws --test ws_adapter
 cargo test -p wingfoil --features ws --lib adapters::ws
+cargo test -p wingfoil --features ws-record --test ws_record_adapter
+cargo test -p wingfoil --features ws-record --lib adapters::ws::record
 ```
 
 **Workflow:** none of its own — tier 1 runs in `rust-test.yml`'s `test` job
@@ -183,6 +211,10 @@ there is no service to stand up.
 `required-features = ["ws"]`. Self-contained: it runs a synthetic venue that
 hangs up after three quotes, so the reconnect and resubscribe are visible in
 the output. The README's sample output is a real run.
+
+`examples/adapters/ws_record/main.rs` → example `ws_record`,
+`required-features = ["ws-record"]`. Records a session, replays it, and fails if
+the two differ. Only the replayed half of the output is pinned in the README.
 
 ## Python
 
@@ -229,8 +261,8 @@ cd crates/wingfoil-python && maturin develop -F extension-module,ws && pytest -q
 
 ## Not done yet
 
-- **No recorder or replay source.** The tap is the seam one is built on; the
-  file format and the replay side are the caller's for now.
+- **Recordings do not hold timer ticks**, so whatever a `ticker` triggers can land
+  at a different instant in a replay. See `record`'s module docs.
 - **No `wss://` test.** Tier 1 is plaintext loopback. The TLS path is exercised
   only by compiling under `ws-tls`; a self-signed fixture like `web-tls`'s
   (`rcgen`) would close that gap.

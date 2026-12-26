@@ -7808,6 +7808,7 @@ dependencies = [
  "wingfoil-derive",
  "wingfoil-wire-types",
  "zmq",
+ "zstd 0.14.5",
 ]
 
 [[package]]
