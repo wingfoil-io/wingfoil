@@ -2651,6 +2651,7 @@ impl Builder {
             layer,
             dispatch: Dispatch::default(),
             timer: TimerPolicy::default(),
+            cores: Box::default(),
             re_runnable: self.re_runnable,
             has_run: false,
             node_visits: 0,
@@ -2809,6 +2810,8 @@ pub struct Runner {
     /// How a realtime run waits out the gap to the next scheduled callback.
     /// [`TimerPolicy::Park`] by default; see [`Runner::with_timer_policy`].
     timer: TimerPolicy,
+    /// CPU IDs requested at the start of each run. Empty by default.
+    cores: Box<[usize]>,
     /// Whether every node can restore itself for a re-run (see
     /// [`Builder::re_runnable`](Builder)). A graph with `external`/`poll`/
     /// `channel` sources or `composite` islands is single-run.
@@ -2920,17 +2923,17 @@ impl Runner {
     /// loop exited immediately) and any re-run ordering silently continued
     /// stale fold/accumulator state.
     fn begin_run(&mut self) -> Result<()> {
+        if self.has_run && !self.re_runnable {
+            bail!(
+                "this Runner is single-run: its graph contains external/poll/channel \
+                 sources or a nested island whose state cannot be reset — build a fresh \
+                 graph to run again (a historical graph of tickers/constants + combinators \
+                 re-runs)"
+            );
+        }
+        crate::runtime::pin_current_thread(&self.cores)?;
         if self.has_run {
-            if self.re_runnable {
-                self.reset();
-            } else {
-                bail!(
-                    "this Runner is single-run: its graph contains external/poll/channel \
-                     sources or a nested island whose state cannot be reset — build a fresh \
-                     graph to run again (a historical graph of tickers/constants + combinators \
-                     re-runs)"
-                );
-            }
+            self.reset();
         }
         self.has_run = true;
         self.node_visits = 0;
@@ -3107,6 +3110,28 @@ impl Runner {
     /// (which never parks).
     pub fn with_timer_policy(mut self, timer: TimerPolicy) -> Self {
         self.timer = timer;
+        self
+    }
+
+    /// Pin the graph thread to these logical CPU IDs at the start of every
+    /// [`run`](Self::run) or `run_dynamic`, before starting any nodes.
+    /// A pinning error leaves the runner available for a retry.
+    ///
+    /// On Linux the thread stays pinned after the run. Start any workers
+    /// that need the original affinity first, since new threads inherit the
+    /// mask. An empty slice (the default) leaves the current mask alone.
+    /// Other platforms ignore this setting. See [`pin_current_thread`](crate::runtime::pin_current_thread).
+    ///
+    /// ```no_run
+    /// # use wingfoil::prelude::*;
+    /// # use wingfoil::{RunFor, RunMode};
+    /// # let g = GraphBuilder::new();
+    /// # let _ = g.ticker(std::time::Duration::from_millis(1)).count();
+    /// g.build().pin_to_cores(&[2]).run(RunMode::RealTime, RunFor::Forever)?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn pin_to_cores(mut self, cores: &[usize]) -> Self {
+        self.cores = cores.into();
         self
     }
 

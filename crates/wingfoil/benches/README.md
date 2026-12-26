@@ -483,38 +483,38 @@ ingress work above.
 
 ## What moves the line
 
-The classes above are where the engine sits **now**. Four projects move it, and
-none of them has landed — one is an open PR, one is a prototype living in an
-example, one needs a NIC rather than code, and one is a spike nobody has run
-yet. They share a property worth stating plainly: **none requires touching the
+The classes above are where the engine sits **now**. Of the four projects
+below, core pinning is available in the runtime. The other three are open.
+They share a property worth stating plainly: **none requires touching the
 kernel, the `TimeQueue`, or the tiers.** Each is an adapter, a runner knob, or a
 new front- or back-end onto the emission machinery that already exists.
 
 Read them as a ladder rather than a list: core pin and bypass are the two rungs
 between the engine's measured cost and a wire-to-trade number, Lightning widens
 what can reach Nitro's compiled tier at all, and Metal is where the same graph
-stops being software. All four are open — the root README has
+stops being software. The root README has
 [how to pick one up](../../../README.md#get-involved).
 
 | Project | Moves | Where it stands |
 |---|---|---|
-| [**Core pin**](#core-pin) | deployment discipline | prototyped in an example, [#392](https://github.com/wingfoil-io/wingfoil/issues/392) |
+| [**Core pin**](#core-pin) | deployment discipline | `Runner::pin_to_cores` on Linux, [#392](https://github.com/wingfoil-io/wingfoil/issues/392) |
 | [**Kernel bypass**](#kernel-bypass) | ingress | designed, not scheduled — [`kernel-bypass-io.md`](../../../docs/planning/proposals/kernel-bypass-io.md) / [#957](https://github.com/wingfoil-io/wingfoil/issues/957); the first rung needs a NIC, not code |
 | [**Project Lightning**](#project-lightning) | what can reach Nitro's compiled tier | implemented, open and unmerged ([#726](https://github.com/wingfoil-io/wingfoil/issues/726) / [#769](https://github.com/wingfoil-io/wingfoil/pull/769)) |
 | [**Project Metal**](#project-metal) | the graph stops being software | exploratory, gated behind Lightning ([#727](https://github.com/wingfoil-io/wingfoil/issues/727)) |
 
 ### Core pin
 
-`pin_to_cores` on the runner, with the NUMA and warm-up knobs beside it. This is
-the "deployment discipline is the operator's problem" half of the HFT gap: the
-spin loop under `Activation::ALWAYS` *is* the graph thread, and pinning it to an
-isolated core was the dominant end-to-end win in the showcase deployment.
+The spin loop under `Activation::ALWAYS` runs on the graph thread. On Linux,
+`g.build().pin_to_cores(&[2, 3])` asks the kernel to schedule that thread on
+logical CPUs 2 and 3. Pick IDs allowed by your deployment. Each run applies
+the mask before starting any nodes and returns an error if pinning fails.
 
-Scoped in [#392](https://github.com/wingfoil-io/wingfoil/issues/392), and a
-working Linux implementation already exists one level out —
-`examples/showcase/trading_e2e/shared.rs` has `pin_current` /
-`pin_current_from_env` (`sched_setaffinity`, with a non-Linux no-op). The job is
-promoting it into `runtime/` with docs and a test, not inventing it.
+The calling thread stays pinned after the run. New threads inherit its
+mask, so start workers that need a wider set first. For a compiled graph,
+call `wingfoil::runtime::pin_current_thread(&[2, 3])?` just before entering
+the graph. The [trading showcase](../examples/showcase/trading_e2e/#pinning-the-graph-thread-to-a-core)
+uses this helper for `WINGFOIL_PIN_GRAPH` and logs failures so it can keep
+running. Both APIs leave affinity unchanged on other platforms.
 
 ### Kernel bypass
 
