@@ -1,19 +1,10 @@
-// `#[must_use]` on the transform/source combinators (#830) has to actually fire
-// at the *call site*, and that is not a given: the attribute is inert when it
-// sits on a trait-impl method (rustc resolves a method call to the trait's
-// item), so an annotation that drifted onto the `__wf_fluent_*` expansions
-// instead of the hand-written `StreamOps` / `SourceOps` declarations would
-// silently stop warning. `deny` turns the lint into the compile error trybuild
-// can pin.
+// Check the lint at each call site (#830). A `#[must_use]` on a trait impl
+// instead of the trait declaration would silently stop warning here.
 //
-// The other half of the pin is the sinks: `for_each` / `for_each_mut` / `print`
-// / `logged` / `inspect` / `timed` / `finally` / `feedback` (and
-// `feedback_loop`, which closes one) are called as bare
-// statements all over this tree (`examples/adapters/fix/main.rs`), so they must
-// **not** warn. They are exercised below under the same `deny`; if one of them
-// ever grows the attribute, this file stops compiling and the expected stderr
-// no longer matches.
-#![deny(unused_must_use)]
+// Each transform and source needs its own expectation. Sharing one across a
+// function would let a single warning satisfy it for every call. Sinks have
+// no expectation, so discarding their handles must compile without a warning.
+#![deny(unused_must_use, unfulfilled_lint_expectations)]
 
 use std::time::Duration;
 
@@ -25,24 +16,49 @@ fn transforms(g: &GraphBuilder) {
 
     // Each of these wires a node that will cycle every tick for the whole run
     // and produce a value nobody reads.
+    #[expect(unused_must_use)]
     count.map(|i: &u64| i * 2);
+    #[expect(unused_must_use)]
     count.filter_value(|i: &u64| *i > 2);
+    #[expect(unused_must_use)]
     count.accumulate();
+    #[expect(unused_must_use)]
     count.with_time();
+    #[expect(unused_must_use)]
     count.fold(0u64, |acc: &mut u64, v: &u64| *acc += v);
+    #[expect(unused_must_use)]
     count.delay(Duration::from_nanos(10));
+    #[expect(unused_must_use)]
     count.audit(Duration::from_nanos(10));
+    #[expect(unused_must_use)]
     count.debounce(Duration::from_nanos(10));
+    #[expect(unused_must_use)]
     count.pairwise();
+    #[expect(unused_must_use)]
     count.try_map_filter(|i: &u64| Ok((i * 2, *i > 2)));
+    #[expect(unused_must_use)]
     count.filter_map(|i: &u64| (*i > 2).then(|| i * 2));
+
+    // These four first shipped without the attribute (#903).
+    #[expect(unused_must_use)]
+    count.take_while(|i: &u64| *i < 5);
+    #[expect(unused_must_use)]
+    count.enumerate();
+    #[expect(unused_must_use)]
+    count.step_by(2);
+    #[expect(unused_must_use)]
+    count.skip_while(|i: &u64| *i < 5);
 }
 
 fn sources(g: &GraphBuilder) {
     // A source is the same bug with nothing upstream of it.
+    #[expect(unused_must_use)]
     g.ticker(Duration::from_nanos(10));
+    #[expect(unused_must_use)]
     g.constant(1u64);
+    #[expect(unused_must_use)]
     g.never();
+    #[expect(unused_must_use)]
     g.channel::<u64>();
 }
 
@@ -67,6 +83,7 @@ fn sinks(g: &GraphBuilder) {
 }
 
 fn start_with_is_must_use(g: &GraphBuilder) {
+    #[expect(unused_must_use)]
     g.constant(7u64).start_with(1);
 }
 

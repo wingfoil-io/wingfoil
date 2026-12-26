@@ -682,10 +682,11 @@ It goes on the **hand-written trait declaration**, and there is one trap:
   **when a new op is genuinely ambiguous — the handle is useful *and* the node
   earns its keep unread — leave the attribute off.**
 
-Pin any addition in `tests/trybuild/must_use_combinators.rs`: it `#![deny]`s
-`unused_must_use` so a warning becomes compiler output trybuild can compare,
-and it exercises the sinks under the same `deny` so a mis-scoped attribute
-breaks the fixture. Regenerate with `TRYBUILD=overwrite`.
+Add a bare call to `tests/trybuild/pass/must_use_combinators.rs`. Put
+`#[expect(unused_must_use)]` on each transform or source call. Leave sinks
+unannotated. The fixture denies both unmet expectations and unexpected
+warnings from discarded handles. Run `cargo test -p wingfoil --test trybuild`
+to check it. There is no `.stderr` to regenerate for this fixture.
 
 **This is the rule new combinators actually miss, and the miss is
 self-propagating.** `take_while` (#886), `enumerate` (#892), `step_by` (#894)
@@ -698,18 +699,8 @@ knowing them is the guard:
   lacks.** `skip_while` sits between `skip` (has it) and `step_by` (didn't),
   so which line you copy decides the outcome. Copy the *attribute*, not the
   neighbour.
-- **`must_use_combinators.rs` is a sample, not a gate.** It lists eight
-  transforms and four sources out of the ~40 on `StreamOps`/`SourceOps`; its
-  job is proving the attribute fires at a call site at all, not enumerating
-  the trait. Nothing fails when a new combinator is missing from it, and no
-  other check covers this — so the declaration is on you.
-
-Adding a combinator to that fixture needs a re-blessed `.stderr`, and
-`TRYBUILD=overwrite` bakes in *your local rustc's* diagnostic wording. This
-sandbox's rustc renders the item path differently from CI's stable
-(`wingfoil::fluent::SourceOps::channel` vs the short `channel`), so a local
-re-bless turns the fixture red on CI. Re-bless only on a toolchain matching
-CI's, or leave the fixture alone.
+- **The fixture samples the traits.** It covers the four omissions above,
+  but it cannot catch a missing attribute on a method nobody calls there.
 
 ## 5. `nitro!` / compiled coverage
 
