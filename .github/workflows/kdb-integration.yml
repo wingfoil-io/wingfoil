@@ -12,6 +12,7 @@ on:
     branches: [ "main" ]
     paths:
       - ".github/workflows/kdb-integration.yml"
+      - ".github/actions/build-python-adapter/**"
       - "crates/wingfoil/src/adapters/kdb**"
       - "crates/wingfoil/src/adapters/cache/**"
       - "crates/wingfoil/src/adapters/common.rs"
@@ -119,23 +120,10 @@ jobs:
       # --- Python bindings (wingfoil-python) ---
       # The same container serves both legs: the Rust tests probe
       # KDB_TEST_HOST/PORT and the Python ones default to localhost:5000.
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-          cache: "pip"
-          cache-dependency-path: crates/wingfoil-python/pyproject.toml
-
-      - name: Install patchelf
-        # maturin uses it to build the extension module on Linux.
-        run: sudo apt-get install -y patchelf protobuf-compiler
-
       - name: Build the Python bindings
-        working-directory: crates/wingfoil-python
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install maturin pytest
-          .venv/bin/maturin develop
+        uses: ./.github/actions/build-python-adapter
+        with:
+          features: kdb
 
       - name: Run Python KDB integration tests
         working-directory: crates/wingfoil-python
