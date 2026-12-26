@@ -25,6 +25,9 @@ transport half of the story whose vocabulary half is
 |---|---|---|
 | `ws_sub(g, run_mode, cfg)` | source | `Result<Stream<Burst<WsMessage>>>` — frames only |
 | `ws_connect(g, run_mode, cfg)` | source | `Result<WsConnection>` — `.messages`, `.status`, `.sender` |
+| `ws_connect_tapped(g, run_mode, cfg, tap)` | source | `Result<WsTappedConnection>` — as `ws_connect`, but `.sender` is a `WsTappedSender` and a `WsTap` sees the session |
+| `WsTap::new(callback)` + `.redact(hook)` | tap | callback is `FnMut(NanoTime, WsTapEvent) -> Result<()>`; hook returns a `WsRedaction` |
+| `WsTappedSinkOps::ws_send_tapped(&sender)` | sink trait | `ws_send` for a tapped connection, on both stream shapes |
 | `WsConfig::new(url)` + `.subscribe()` / `.on_connect()` / `.backoff()` / `.idle_timeout()` / `.ping_interval()` / `.buffer_size()` | config | chainable; `From<&str>`/`From<String>` for the bare-URL case |
 | `WsConfig::redacted()` | config | **the only form allowed in an error message** |
 | `WsBackoff` | config | exponential + equal jitter; `max_attempts: None` retries forever |
@@ -35,9 +38,9 @@ transport half of the story whose vocabulary half is
 
 ## What to know before changing it
 
-- **Realtime only.** Both factories reject `RunMode::HistoricalFrom` at wiring
-  (register B2). A live socket has no historical timeline; record frames and
-  replay the recording for a backtest.
+- **Realtime only.** Every factory rejects `RunMode::HistoricalFrom` at wiring
+  (register B2). A live socket has no historical timeline; record the
+  session through the tap and replay the recording for a backtest.
 - **Wiring validates, `start()` connects.** The URL scheme, the TLS feature and
   the run mode are checked at wiring and return `Err`. A *connection* failure is
   not a wiring error — it is retried per `WsBackoff`.
@@ -79,6 +82,25 @@ transport half of the story whose vocabulary half is
   strictly ordered before the frames that followed it. A separate source could
   not promise that. Frames keep their burst; status does not — it is
   level-triggered state, so the op takes the last transition in the cycle.
+- **The tap runs on the graph thread, never on the socket task.** Its times are
+  `Ctx::time()`. It is not a `WsConfig` field for that reason: config moves into
+  the tokio task. Three things hold it together, and each is easy to undo:
+  - *It hangs off the multiplexed `WsItem` stream*, not off `messages`/`status`.
+    After the split the relative order is gone, and `status` has dropped all but
+    a cycle's last transition. Being a layer ahead of any node that can react to
+    a frame is also what puts a frame before its replies in one cycle.
+  - *A tapped connection never hands out a `WsSender`.* That handle sends from
+    any thread with no engine time, so it would be a way round the tap.
+    `WsTappedSender` is `!Send` and wants a `Ctx`. Do not add an accessor for
+    the inner sender.
+  - *`WsTap::redact` wraps the tap it is given* (last added runs first), so there
+    is no path to the callback around the hook. Keep it a wrapper rather than an
+    optional field somebody has to remember to consult, and keep frame contents
+    out of tap error context.
+- **The tap does not see `subscriptions` or `on_connect` output**, deliberately:
+  the connection task sends those and a replay does not need them. Nor does it
+  reliably see `Failed`: the realtime channel receiver drops the burst it was
+  building when it drains the error right behind it.
 - **The idle timeout is not optional in practice.** Venues routinely stop
   sending without closing the TCP connection, and no socket-level error will
   ever tell you. `idle_timeout` is the only thing that notices.
@@ -107,7 +129,7 @@ transport half of the story whose vocabulary half is
 ## Deviations from convention
 
 The canonical list is the `# Deviations` discussion in the module `//!` header.
-Two worth flagging here because they depart from `/new-adapter`:
+Three worth flagging here because they depart from `/new-adapter`:
 
 1. **`ws_connect` returns a `WsConnection` struct, not a `*_with_status`
    tuple** (skill step 8a). Three parallel outputs (frames, status, sender)
@@ -115,7 +137,8 @@ Two worth flagging here because they depart from `/new-adapter`:
    untouched exactly as the step requires.
 2. **`WsItem` and `WsItemOps` are public** although they are plumbing. The
    `#[op(build = …)]` impls are public, so their input type cannot be private.
-   Neither factory returns a `WsItem`.
+   No factory returns a `WsItem`.
+3. **The tap has no Python binding** (register D31).
 
 ## Tests
 
@@ -124,20 +147,25 @@ Tier 1 only — the loopback server is started by the test file.
 - `src/adapters/ws/mod.rs` `mod tests` — URL redaction (userinfo, secret query
   keys, case-insensitivity, an `@` in the path), the backoff schedule
   (growth, cap, `u32::MAX` saturation, jitter bounds and variation, a
-  multiplier below 1.0), and `Debug`/`Clone` across the closure (the
-  `<on_connect>` placeholder, and `Arc` sharing).
+  multiplier below 1.0), `Debug`/`Clone` across the closure (the
+  `<on_connect>` placeholder, and `Arc` sharing), and the tap over a *scripted*
+  session under `HistoricalFrom`: exact order and engine times, redaction both
+  ways and hook stacking, a failing tap. They are inline because they need the
+  private `tap_items`.
 - `tests/ws_adapter.rs`, `#![cfg(feature = "ws")]` — wiring rejections
   (historical, non-WS scheme, `wss://` without `ws-tls`, credential leaks),
   frame ordering, subscribe-on-connect, **resubscribe-after-reconnect**, the
   idle-timeout reconnect, status transitions, backoff exhaustion aborting the
   run (both for a refused port and for **a handshake that completes and then
   closes**), the outbound sender (including frames queued before connect), and
+  the tap over a real socket (**order across a drop and reconnect**, times equal
+  to the graph's own, redaction, no extra node when untapped), and
   on-connect payloads (**rendered fresh on every connect**, ahead of the queued
   backlog, appended after the static list, and not rendered for a connect that
   never completed).
 
-These assert **values, not tick times**: a realtime-only source stamps
-wall-clock reads, so there is nothing deterministic to assert about its
+The socket tests assert **values, not tick times**: a realtime-only source
+stamps wall-clock reads, so there is nothing deterministic to assert about its
 timestamps. The historical-determinism convention applies to replay sources.
 
 ```bash
@@ -183,6 +211,8 @@ is `wss://`. **In `all-adapters` and in the wheel.**
   connect sends no rendered payloads. A non-callable raises at wiring. This is
   the one `Py<PyAny>` held off the graph thread; it is invoked in place and never
   crosses a channel, so the payload rule is untouched.
+- **The tap is not bound** (register D31). `WsConnection` wraps the untapped
+  `ws_connect`, unchanged.
 - Tests: `crates/wingfoil-python/tests/test_ws.py` — **one group, no marker,
   no service, run by default** in `python-test.yml`. The round trips use a
   ~70-line stdlib WebSocket server in the test file. That is the mirror image
@@ -199,6 +229,8 @@ cd crates/wingfoil-python && maturin develop -F extension-module,ws && pytest -q
 
 ## Not done yet
 
+- **No recorder or replay source.** The tap is the seam one is built on; the
+  file format and the replay side are the caller's for now.
 - **No `wss://` test.** Tier 1 is plaintext loopback. The TLS path is exercised
   only by compiling under `ws-tls`; a self-signed fixture like `web-tls`'s
   (`rcgen`) would close that gap.
