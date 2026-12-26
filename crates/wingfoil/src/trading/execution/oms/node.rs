@@ -1393,6 +1393,45 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_of_reprices_counts_only_the_extra_desireds() {
+        let g = GraphBuilder::new();
+        let desired = rows(
+            &g,
+            vec![
+                (bid(A, "100", 1_000), 1_000),
+                (bid(B, "50", 1_000), 1_000),
+                (bid(A, "101", 1_000), 1_000),
+                (bid(A, "102", 1_000), 1_000),
+                (bid(A, "103", 1_000), 1_000),
+                (bid(A, "104", 1_000), 1_000),
+                (bid(A, "105", 2_000), 2_000),
+                (bid(A, "106", 3_000), 3_000),
+                (bid(A, "107", 3_000), 3_000),
+            ],
+        );
+        let (requests, _, count) = desired
+            .wire_oms(config(), Epoch::ZERO, &rows(&g, vec![]))
+            .reading(Oms::coalesced)
+            .build();
+        let sent = requests.with_time().accumulate();
+        let counts = count.with_time().accumulate();
+        let mut runner = g.build();
+        runner
+            .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(3))
+            .unwrap();
+        assert_eq!(
+            runner.value(&counts),
+            vec![(t(1_000), 4), (t(2_000), 4), (t(3_000), 5)]
+        );
+        let sent = runner.value(&sent);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, t(1_000));
+        assert_eq!(sent[0].1.len(), 2);
+        assert_eq!(place(&sent[0].1[0]), (id(1), A, px("104")));
+        assert_eq!(place(&sent[0].1[1]), (id(2), B, px("50")));
+    }
+
+    #[test]
     fn pacing_reports_the_meter_at_the_desireds_instant() {
         use crate::trading::execution::oms::{Deferral, HeldKind, HeldRequest};
         use crate::trading::execution::rate_limit::Ratio;
