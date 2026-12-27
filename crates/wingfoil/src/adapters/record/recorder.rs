@@ -1,4 +1,4 @@
-//! The recording half: a [`WsTap`] that writes what it is shown.
+//! The recording half: frames and session events, written as they happen.
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -11,10 +11,10 @@ use wingfoil::NanoTime;
 
 use super::codec::{DEFAULT_LEVEL, FrameWriter};
 use super::error::ReplayError;
+use super::frame::{Direction, SessionEvent};
 use super::lock::DirLock;
 use super::manifest::Manifest;
 use super::segments::{Recording, SegmentWriter, compress, hour_of, segment_name};
-use crate::adapters::ws::{WsDirection, WsMessage, WsStatus, WsTap, WsTapEvent};
 
 /// How much engine time may pass between flushes of the open segment: the bound
 /// on what a hard kill costs.
@@ -46,31 +46,32 @@ struct Inner {
     payload_bytes: u64,
 }
 
-/// Writes a [`ws_connect_tapped`](crate::adapters::ws::ws_connect_tapped)
-/// session to a directory, for [`Replay`](super::Replay) to play back.
+/// Writes a session to a directory, for [`Replay`](super::Replay) to play back.
 ///
-/// [`tap`](Self::tap) is the way in. The handle is cheap to clone and all clones
-/// are one recorder, so keep one to [`close`](Self::close) after the run.
+/// A transport drives it from a node on the graph, with [`frame`](Self::frame)
+/// and [`session`](Self::session): see [the module docs](mod@super#transports).
+/// The handle is cheap to clone and all clones are one recorder, so keep one
+/// to [`close`](Self::close) after the run.
 ///
 /// ```no_run
-/// use wingfoil::adapters::ws::record::{Manifest, Recorder};
-/// use wingfoil::adapters::ws::{WsConfig, WsRedaction, ws_connect_tapped};
+/// use wingfoil::adapters::record::{Direction, Manifest, Recorder, SessionEvent};
 /// use wingfoil::prelude::*;
 ///
 /// # fn main() -> anyhow::Result<()> {
-/// let config = WsConfig::new("wss://feed.example/stream");
-/// let recorder = Recorder::new("recordings/today")?.describing(Manifest::new(&config.url))?;
+/// let recorder = Recorder::new("recordings/today")?
+///     .describing(Manifest::new("lines", "/dev/ttyUSB0"))?;
 ///
 /// let g = GraphBuilder::new();
-/// let tap = recorder.tap().redact(|_direction, message| match message.as_text() {
-///     Some(text) if text.contains("\"token\"") => WsRedaction::Replace(r#"{"token":"***"}"#.into()),
-///     _ => WsRedaction::Keep,
+/// let lines = g.ticker(std::time::Duration::from_secs(1)).count();
+/// let writing = recorder.clone();
+/// let _ = lines.with_time().for_each(move |(time, n): &(NanoTime, u64)| {
+///     if *n == 1 {
+///         writing.session(*time, SessionEvent::Connected)?;
+///     }
+///     writing.frame(*time, Direction::Inbound, 0, format!("line {n}").as_bytes())
 /// });
-/// let connection = ws_connect_tapped(&g, RunMode::RealTime, config, tap)?;
-/// // ... wire `connection`, then:
-/// g.build().run(RunMode::RealTime, RunFor::Forever)?;
+/// g.build().run(RunMode::RealTime, RunFor::Cycles(10))?;
 /// recorder.close()?;
-/// # let _ = connection;
 /// # Ok(())
 /// # }
 /// ```
@@ -82,7 +83,8 @@ struct Inner {
 /// synced on its own, so a hard kill loses up to
 /// [`flushing_every`](Self::flushing_every) of engine time and leaves a segment
 /// that ends mid-record, which a replay reads up to. An error (a full disk)
-/// aborts the run, as any tap's does.
+/// is returned from the call that hit it, for the transport's node to
+/// abort the run with.
 ///
 /// # Segments have to join up
 ///
@@ -101,8 +103,8 @@ struct Inner {
 /// # Credentials
 ///
 /// It writes what reaches it, and knows nothing about any protocol. A recording
-/// is a file that gets copied around, so anything secret in a frame must be taken
-/// out by a [`WsTap::redact`] on top of [`tap`](Self::tap), as above.
+/// is a file that gets copied around, so a transport must give its user a way to
+/// take anything secret out of a frame before it gets here.
 #[derive(Clone)]
 pub struct Recorder {
     shared: Rc<Shared>,
@@ -190,51 +192,45 @@ impl Recorder {
     /// [`ReplayError::ManifestDisagrees`] if the directory already holds a
     /// recording this does not describe, or an I/O error.
     pub fn describing(self, manifest: Manifest) -> Result<Self, ReplayError> {
-        self.describe(manifest)?;
+        let joined = manifest.join(self.dir())?;
+        *self.shared.manifest.borrow_mut() = Some(joined);
         Ok(self)
     }
 
-    pub(super) fn describe(&self, manifest: Manifest) -> Result<(), ReplayError> {
-        let joined = manifest.join(self.dir())?;
-        *self.shared.manifest.borrow_mut() = Some(joined);
-        Ok(())
+    /// What this recorder was told it is recording, or `None` if it was not. Its
+    /// counts are as they stood before this session.
+    pub fn manifest(&self) -> Option<Manifest> {
+        self.shared.manifest.borrow().clone()
     }
 
-    pub(super) fn is_described(&self) -> bool {
-        self.shared.manifest.borrow().is_some()
-    }
-
-    /// The tap to give
-    /// [`ws_connect_tapped`](crate::adapters::ws::ws_connect_tapped). Put a
-    /// [`WsTap::redact`] on it if the protocol carries secrets in its frames.
-    pub fn tap(&self) -> WsTap {
-        let recorder = self.clone();
-        WsTap::new(move |time, event| match event {
-            WsTapEvent::Message(direction, message) => recorder.frame(time, direction, message),
-            WsTapEvent::Status(status) => recorder.status(time, status),
-        })
-    }
-
-    /// Record one frame. [`tap`](Self::tap) calls this; calling it directly is
-    /// how a test writes a recording without a socket.
+    /// Record one frame. `tag` says which of the transport's kinds of message it
+    /// is: see [`Frame::tag`](super::Frame::tag).
     ///
-    /// `time` must not go backwards from one call to the next.
+    /// `time` is the cycle's [`Ctx::time`](crate::op::Ctx::time), and must not go
+    /// backwards from one call to the next.
     ///
     /// # Errors
     ///
     /// If the frame's hour does not continue the directory, or cannot be
     /// written. The message says whether this frame reached the segment.
-    pub fn frame(&self, time: NanoTime, direction: WsDirection, message: &WsMessage) -> Result<()> {
-        self.append(time, Written::Frame(direction, message))
+    pub fn frame(
+        &self,
+        time: NanoTime,
+        direction: Direction,
+        tag: u8,
+        payload: &[u8],
+    ) -> Result<()> {
+        self.append(time, Written::Frame(direction, tag, payload))
     }
 
-    /// Record one connection transition, as [`frame`](Self::frame).
+    /// Record something that happened to the connection, as
+    /// [`frame`](Self::frame).
     ///
     /// # Errors
     ///
     /// As [`frame`](Self::frame).
-    pub fn status(&self, time: NanoTime, status: WsStatus) -> Result<()> {
-        self.append(time, Written::Status(status))
+    pub fn session(&self, time: NanoTime, event: SessionEvent) -> Result<()> {
+        self.append(time, Written::Session(event))
     }
 
     /// Where the recording is being written.
@@ -256,7 +252,7 @@ impl Recorder {
     /// date.
     ///
     /// Dropping the last clone does this too, but can only log a failure, and
-    /// the graph's tap holds a clone. So call it once the run is over.
+    /// the graph is holding a clone. So call it once the run is over.
     ///
     /// # Errors
     ///
@@ -304,7 +300,7 @@ impl Recorder {
             None => Ok(()),
         };
         if let Err(err) = &closed {
-            log::error!("ws recorder: closing the previous segment failed: {err:#}");
+            log::error!("recorder: closing the previous segment failed: {err:#}");
         }
 
         if inner.open.is_none() {
@@ -318,7 +314,7 @@ impl Recorder {
             if leaving.is_some()
                 && let Err(err) = shared.count(&inner)
             {
-                log::warn!("ws recorder: updating the manifest failed: {err}");
+                log::warn!("recorder: updating the manifest failed: {err}");
             }
         }
 
@@ -339,9 +335,9 @@ impl Recorder {
             .write(writer, time)
             .with_context(|| format!("writing to {}", segment.path.display()))
             .with_context(|| format!("the {what} at {time} was not recorded"))?;
-        if let Written::Frame(_, message) = written {
+        if let Written::Frame(_, _, payload) = written {
             *frames += 1;
-            *payload_bytes += message.as_bytes().len() as u64;
+            *payload_bytes += payload.len() as u64;
         }
 
         let since_flush = u64::from(time).saturating_sub(u64::from(segment.flushed_at));
@@ -386,7 +382,7 @@ impl Shared {
     fn open_segment(&self, hour: u64, time: NanoTime) -> Result<Segment, ReplayError> {
         self.continues(hour)?;
         let (path, writer) = self.recording.create(hour, self.level)?;
-        log::info!("ws recorder: opened {}", path.display());
+        log::info!("recorder: opened {}", path.display());
         Ok(Segment {
             hour,
             path,
@@ -426,7 +422,7 @@ impl Drop for Shared {
     /// Best effort: a tidy shutdown should not leave a truncated segment.
     fn drop(&mut self) {
         if let Err(err) = self.close() {
-            log::error!("ws recorder: closing the last segment failed: {err:#}");
+            log::error!("recorder: closing the last segment failed: {err:#}");
         }
     }
 }
@@ -462,22 +458,24 @@ fn finish(segment: Segment) -> Result<()> {
         .map_err(std::io::IntoInnerError::into_error)
         .with_context(closing)?;
     file.sync_all().with_context(closing)?;
-    log::info!("ws recorder: closed {}", path.display());
+    log::info!("recorder: closed {}", path.display());
     Ok(())
 }
 
 /// One record on its way to disk, borrowed all the way: this runs in every cycle
 /// that carries a frame.
 enum Written<'a> {
-    Frame(WsDirection, &'a WsMessage),
-    Status(WsStatus),
+    Frame(Direction, u8, &'a [u8]),
+    Session(SessionEvent),
 }
 
 impl Written<'_> {
     fn write(&self, writer: &mut SegmentWriter, time: NanoTime) -> Result<(), ReplayError> {
         match self {
-            Written::Frame(direction, message) => writer.write_frame(time, *direction, message),
-            Written::Status(status) => writer.write_status(time, *status),
+            Written::Frame(direction, tag, payload) => {
+                writer.write_frame(time, *direction, *tag, payload)
+            }
+            Written::Session(event) => writer.write_session(time, *event),
         }
     }
 
@@ -485,7 +483,7 @@ impl Written<'_> {
     fn what(&self) -> &'static str {
         match self {
             Written::Frame(..) => "frame",
-            Written::Status(_) => "status transition",
+            Written::Session(_) => "session event",
         }
     }
 }
@@ -496,7 +494,7 @@ mod tests {
     use super::super::segments::MAX_SEQUENCE;
     use super::super::testing::TempDir;
     use super::*;
-    use WsDirection::{Inbound, Outbound};
+    use Direction::{Inbound, Outbound};
 
     /// 2026-01-01T12:00:00Z.
     const HOUR_12: u64 = 1_767_268_800 * SECOND;
@@ -512,7 +510,7 @@ mod tests {
     }
 
     fn put(recorder: &Recorder, offset: u64) -> Result<()> {
-        recorder.frame(at(offset), Inbound, &r#"{"seq":1}"#.into())
+        recorder.frame(at(offset), Inbound, 0, br#"{"seq":1}"#)
     }
 
     fn segments(dir: &Path) -> Vec<String> {
@@ -560,36 +558,41 @@ mod tests {
         Recorder::new(dir.path()).expect("free once the first is gone");
     }
 
-    /// Everything the tap can report, in the order it did, same-instant records
+    /// Every kind of record, in the order it was given, same-instant records
     /// included.
     #[test]
-    fn what_the_tap_is_shown_reads_back_record_for_record() {
+    fn what_is_recorded_reads_back_record_for_record() {
         let dir = TempDir::new("recorder-round-trip");
+        let frame = |offset, direction, tag, payload: &[u8]| {
+            Record::Frame(Frame {
+                time: at(offset),
+                direction,
+                tag,
+                payload: payload.to_vec(),
+            })
+        };
+        let session = |offset, event| Record::Session {
+            time: at(offset),
+            event,
+        };
         let records = vec![
-            Record::Status {
-                time: at(0),
-                status: WsStatus::Connected,
-            },
-            Record::Frame(Frame::new(at(1), Outbound, r#"{"op":"subscribe"}"#)),
-            Record::Frame(Frame::new(at(1), Inbound, r#"{"seq":1,"px":"101.5"}"#)),
-            Record::Frame(Frame::new(at(1), Outbound, vec![0u8, 255])),
-            Record::Frame(Frame::new(at(2), Inbound, vec![1u8])),
-            Record::Status {
-                time: at(3),
-                status: WsStatus::Reconnecting { attempt: 2 },
-            },
+            session(0, SessionEvent::Connected),
+            frame(1, Outbound, 0, br#"{"op":"subscribe"}"#),
+            frame(1, Inbound, 0, br#"{"seq":1,"px":"101.5"}"#),
+            frame(1, Outbound, 1, &[0, 255]),
+            frame(2, Inbound, 7, &[1]),
+            session(3, SessionEvent::Reconnecting { attempt: 2 }),
         ];
 
         let recorder = Recorder::new(dir.path()).expect("recorder");
-        let mut tap = recorder.tap();
         for record in &records {
-            let event = match record {
-                Record::Frame(f) => WsTapEvent::Message(f.direction, &f.message),
-                Record::Status { status, .. } => WsTapEvent::Status(*status),
-            };
-            tap.event(record.time(), event).expect("record");
+            match record {
+                Record::Frame(f) => recorder.frame(f.time, f.direction, f.tag, &f.payload),
+                Record::Session { time, event } => recorder.session(*time, *event),
+            }
+            .expect("record");
         }
-        assert_eq!(recorder.frames(), 4, "transitions are not frames");
+        assert_eq!(recorder.frames(), 4, "session events are not frames");
         assert_eq!(recorder.payload_bytes(), 18 + 22 + 2 + 1);
         recorder.close().expect("close");
         assert_eq!(read_back(dir.path()), records);
@@ -599,7 +602,7 @@ mod tests {
     fn crossing_an_hour_opens_a_new_segment() {
         let dir = TempDir::new("recorder-rotate");
         let recorder = Recorder::new(dir.path())
-            .and_then(|r| r.describing(Manifest::new("ws://feed.example")))
+            .and_then(|r| r.describing(Manifest::new("test", "feed.example")))
             .expect("recorder");
         for offset in [0, ONE_HOUR - 1, ONE_HOUR, 2 * ONE_HOUR] {
             put(&recorder, offset).expect("record");
@@ -623,15 +626,15 @@ mod tests {
     fn dropping_the_last_handle_closes_the_segment() {
         let dir = TempDir::new("recorder-drop-closes");
         let recorder = Recorder::new(dir.path()).expect("recorder");
-        let tap = recorder.tap();
+        let clone = recorder.clone();
         put(&recorder, 0).expect("record");
         drop(recorder);
         assert_eq!(
             readable(&dir.path().join(name(0))),
             0,
-            "the tap is still recording"
+            "a clone is still recording"
         );
-        drop(tap);
+        drop(clone);
         assert_eq!(read_back(dir.path()).len(), 1);
     }
 

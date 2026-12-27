@@ -195,8 +195,8 @@ impl Captures {
         std::fs::create_dir(&dir)
             .with_context(|| format!("creating the recording {}", dir.display()))?;
         match &refused {
-            Some(why) => log::warn!("ws recorder: starting {}: {why}", dir.display()),
-            None => log::info!("ws recorder: starting {}", dir.display()),
+            Some(why) => log::warn!("recorder: starting {}: {why}", dir.display()),
+            None => log::info!("recorder: starting {}", dir.display()),
         }
         let recorder = Recorder::new(&dir)?.describing(manifest.clone())?;
         Ok(Chosen { recorder, refused })
@@ -216,9 +216,9 @@ impl Captures {
 mod tests {
     use serde_json::json;
 
+    use super::super::frame::Direction;
     use super::super::testing::TempDir;
     use super::*;
-    use crate::adapters::ws::WsDirection;
 
     const MINUTE: u64 = 60 * 1_000_000_000;
     const HOUR: u64 = 60 * MINUTE;
@@ -229,7 +229,7 @@ mod tests {
     }
 
     fn manifest(depth: u32) -> Manifest {
-        Manifest::new("ws://feed.example").with_ext(json!({ "depth": depth }))
+        Manifest::new("test", "feed.example").with_ext(json!({ "depth": depth }))
     }
 
     /// Record one frame at `offset`, and say why it went into a new directory.
@@ -237,7 +237,7 @@ mod tests {
         let Chosen { recorder, refused } =
             captures.open(&manifest(depth), at(offset)).expect("open");
         recorder
-            .frame(at(offset), WsDirection::Inbound, &r#"{"seq":1}"#.into())
+            .frame(at(offset), Direction::Inbound, 0, br#"{"seq":1}"#)
             .expect("record");
         recorder.close().expect("close");
         refused

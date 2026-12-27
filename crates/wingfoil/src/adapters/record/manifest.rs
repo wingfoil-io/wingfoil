@@ -10,7 +10,7 @@ use wingfoil::NanoTime;
 use super::codec::{SUPPORTED_VERSIONS, VERSION, unsupported};
 use super::error::ReplayError;
 use super::segments::hour_stamp;
-use crate::adapters::ws::redact_url;
+use crate::adapters::common::redact_url;
 
 /// The manifest's filename, beside the segments it describes. Not a segment
 /// name, so a listing skips it.
@@ -18,7 +18,7 @@ pub const MANIFEST_NAME: &str = "manifest.json";
 
 /// What a recording says about itself, as `manifest.json` beside the segments.
 ///
-/// The fields here are the ones that mean something for any WebSocket.
+/// The fields here are the ones that mean something for any transport.
 /// Everything a *protocol* needs to make sense of the frames on replay goes in
 /// [`ext`](Self::ext), which is stored and compared but never interpreted.
 ///
@@ -30,8 +30,8 @@ pub const MANIFEST_NAME: &str = "manifest.json";
 /// crash they, not these counts, are the truth.
 ///
 /// Every session recorded into one directory shares its manifest, so
-/// `describing` refuses a session whose `ext` or format version differs from the
-/// one already there.
+/// `describing` refuses a session whose transport, `ext` or format version
+/// differs from the one already there.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Manifest {
     /// The on-disk format of the segments and of this file. Checked before
@@ -40,6 +40,10 @@ pub struct Manifest {
     pub format_version: u16,
     /// The wingfoil version that recorded the latest session.
     pub wingfoil_version: String,
+    /// The transport that wrote it, as the transport calls itself, and so who
+    /// knows what a [`Frame::tag`](super::Frame::tag) means. Replaying it as
+    /// another is refused ([`ReplayError::WrongTransport`]).
+    pub transport: String,
     /// What the latest session was connected to, with credentials masked by
     /// [`redact_url`].
     pub endpoint: String,
@@ -65,12 +69,14 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Describe a session with `endpoint`, starting now. Credentials in the URL
-    /// are masked by [`redact_url`], which is best effort.
-    pub fn new(endpoint: impl AsRef<str>) -> Self {
+    /// Describe a session over `transport` with `endpoint`, starting now.
+    /// Credentials in an endpoint that is a URL are masked by [`redact_url`],
+    /// which is best effort.
+    pub fn new(transport: impl Into<String>, endpoint: impl AsRef<str>) -> Self {
         Self {
             format_version: VERSION,
             wingfoil_version: env!("CARGO_PKG_VERSION").to_string(),
+            transport: transport.into(),
             endpoint: redact_url(endpoint.as_ref()),
             recorded_at: NaiveDateTime::from(NanoTime::now()).and_utc().to_rfc3339(),
             first_hour: None,
@@ -180,6 +186,13 @@ impl Manifest {
                 self.format_version.to_string(),
             ));
         }
+        if existing.transport != self.transport {
+            return Err(disagrees(
+                "transport",
+                existing.transport.clone(),
+                self.transport.clone(),
+            ));
+        }
         // Compared as it reads back, since a float can shift in its last digit on
         // the way through text, and `existing` has been there.
         let ext: Value =
@@ -195,7 +208,7 @@ impl Manifest {
             // Not fatal: the same feed may well be served from two addresses.
             // But only the latest is kept, so say it while both are known.
             log::warn!(
-                "ws recorder: {} was recorded from {}, and this session records {} into it",
+                "recorder: {} was recorded from {}, and this session records {} into it",
                 dir.display(),
                 existing.endpoint,
                 self.endpoint
@@ -214,7 +227,7 @@ mod tests {
     use super::*;
 
     fn manifest() -> Manifest {
-        Manifest::new("wss://feed.example/stream").with_ext(json!({"depth": 10}))
+        Manifest::new("test", "wss://feed.example/stream").with_ext(json!({"depth": 10}))
     }
 
     #[test]
@@ -233,6 +246,7 @@ mod tests {
         let read = Manifest::read(dir.path()).expect("read").expect("present");
         assert_eq!(read, written);
         assert_eq!(read.ext, ext);
+        assert_eq!(read.transport, "test");
         assert_eq!(read.format_version, VERSION);
         assert_eq!(read.wingfoil_version, env!("CARGO_PKG_VERSION"));
         assert!(read.recorded_at.ends_with("+00:00"), "{}", read.recorded_at);
@@ -253,7 +267,10 @@ mod tests {
 
     #[test]
     fn an_endpoint_never_carries_a_credential() {
-        let manifest = Manifest::new("wss://me:hunter2@feed.example/stream?api_key=abc&v=2");
+        let manifest = Manifest::new(
+            "test",
+            "wss://me:hunter2@feed.example/stream?api_key=abc&v=2",
+        );
         assert!(!manifest.endpoint.contains("hunter2") && !manifest.endpoint.contains("abc"));
         assert!(manifest.endpoint.contains("feed.example/stream"));
     }
@@ -290,6 +307,19 @@ mod tests {
                 "{err:#?}"
             );
         }
+    }
+
+    #[test]
+    fn a_second_session_over_another_transport_is_refused() {
+        let dir = TempDir::created("manifest-transport-clash");
+        manifest().join(dir.path()).expect("first session");
+        let err = Manifest::new("other", "feed.example")
+            .with_ext(json!({"depth": 10}))
+            .join(dir.path())
+            .expect_err("refused");
+        assert!(err.wants_a_new_directory(), "{err:#?}");
+        let text = err.to_string();
+        assert!(text.contains("transport is test"), "{text}");
     }
 
     #[test]

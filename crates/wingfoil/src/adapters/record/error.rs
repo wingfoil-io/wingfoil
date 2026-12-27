@@ -27,13 +27,13 @@ pub enum ReplayError {
     /// for the end of the recording.
     #[error("recording ends {at}")]
     Truncated {
-        /// Where it ran out, as a phrase: `"7 bytes into a 13-byte record
+        /// Where it ran out, as a phrase: `"7 bytes into a 14-byte record
         /// header"`.
         at: String,
     },
 
     /// The stream does not start with [`MAGIC`](super::codec::MAGIC).
-    #[error("not a WebSocket recording: magic is {magic:?}")]
+    #[error("not a recording: magic is {magic:?}")]
     NotARecording {
         /// The eight bytes that were there instead.
         magic: [u8; 8],
@@ -77,12 +77,32 @@ pub enum ReplayError {
         max: u32,
     },
 
-    /// A recorded text frame that is not UTF-8.
-    #[error("recorded text frame is not UTF-8")]
-    NotUtf8 {
-        /// What `String::from_utf8` said.
+    /// A recording written by another transport than the one replaying it.
+    #[error(
+        "the recording at {dir} was written by the `{recorded}` transport, not `{expected}`: \
+         replay it with the adapter that recorded it"
+    )]
+    WrongTransport {
+        /// The recording.
+        dir: PathBuf,
+        /// The transport its manifest names.
+        recorded: String,
+        /// The transport asked to replay it.
+        expected: String,
+    },
+
+    /// A record that decodes but that the transport replaying it cannot turn back
+    /// into a message of its own. See
+    /// [`Opened::replay_as`](super::Opened::replay_as).
+    #[error("the record at {time} in {path} cannot be replayed as the transport's own")]
+    Unconvertible {
+        /// The segment.
+        path: PathBuf,
+        /// The record's time.
+        time: NanoTime,
+        /// What the transport said.
         #[source]
-        source: std::string::FromUtf8Error,
+        source: anyhow::Error,
     },
 
     /// The filesystem, saying no.
@@ -208,8 +228,8 @@ pub enum ReplayError {
 
     /// A replay run under [`RunMode::RealTime`](wingfoil::RunMode).
     #[error(
-        "a recording has no live timeline: replay it under `opened.run_mode()`, or connect a \
-         socket instead"
+        "a recording has no live timeline: replay it under `opened.run_mode()`, or use a live \
+         connection instead"
     )]
     RealTime,
 

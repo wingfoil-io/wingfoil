@@ -879,27 +879,32 @@ A live-only adapter can still be backtested if its traffic can be recorded.
 - **Test order and times on a scripted historical session** (`g.replay` of
   `Item`s into the tap node); use the live socket only for what needs one.
 
-**The other half is a replay that hands back the same parts** as the live
-factory. `ws::record` is the reference:
+**Do not write the recorder, the replay source or a file format.**
+[`adapters::record`](../../crates/wingfoil/src/adapters/record/mod.rs) (feature
+`record`) is all three and knows nothing about any transport. Making a live-only
+adapter replayable is binding it, in a `record` submodule behind a feature
+`<name>-record = ["<name>", "record"]`. `ws::record` is the reference:
 
-- **Write an adapter that sits on `ws` as a constructor from the connection's
-  three parts** (frames, status, sender: `WsTappedConnection`), and have the
-  socket-backed constructor connect and call it. Then `Opened::replay(&g)` drives
-  it with no second code path. An adapter whose only constructor takes a URL
-  cannot be backtested from a recording.
-- **Feed the replay through the same demux as the live source.** Replay the
-  multiplexed `Item`s and split them with the same ops, instead of building the
-  output streams separately, or same-cycle ordering will drift.
+- **Recording:** from the tap, call `Recorder::frame(time, direction, tag, payload)`
+  and `Recorder::session(time, event)`. Map your status type onto `SessionEvent`,
+  and number your message kinds as tags.
+- **Replaying:** `Opened::replay_as(&g, "<name>", convert)`, where `convert` turns a
+  `Record` back into the multiplexed `Item` your live source produces. Drop
+  outbound frames, and refuse a tag you do not know.
+- **Hand back the same parts as the live factory**, by feeding those `Item`s
+  through **the same demux**. Building the output streams separately lets
+  same-cycle ordering drift. Then tell users to write their adapter as a
+  constructor from those parts (for `ws`, a `WsTappedConnection`), which the
+  socket-backed constructor calls: one whose only constructor takes a URL cannot
+  be backtested from a recording.
 - **Give the replay an outbound half that discards**, but still reports to a tap.
   Re-recording a replay and comparing the two recordings is the strongest test
   there is of a graph's sends.
-- **Check the run mode in the deferred `setup`**
-  (`source_at_start_with_params` passes it) and spawn the reader there too, over
-  a bounded channel. Route a panic in the reader to `send_error`: a thread that
-  just stops must not look like the end of the data.
-- **Version the format in the header of every file**, refuse a version you do not
-  know, and say in the docs what a replay does *not* reproduce. Timers are always
-  on that list.
+- **The manifest name and the tags are on disk**, so pin them in a test. If the
+  core seems to need a change for your transport, stop: the split is that it does
+  not, and a change to the format is a new `FormatVersion`.
+- **Say in the docs what a replay does not reproduce** for your transport, on top
+  of the core's list (timers).
 - **Drain the client's frames before a test server closes its socket.** Closing
   with unread data sends a reset, and the client can lose the last frames it was
   sent.

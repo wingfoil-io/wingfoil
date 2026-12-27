@@ -10,7 +10,8 @@
 //! Two kinds. The ones at the top record a live session with an in-process server
 //! and compare the replay with *what the live graph saw*, times included, since a
 //! live run's times are not known in advance. The rest write a recording by hand,
-//! at times of their choosing, and assert exact values.
+//! at times of their choosing, and assert exact values. What does not depend on the
+//! transport is tested without it, in `record_adapter.rs`.
 #![cfg(feature = "ws-record")]
 
 use std::cell::RefCell;
@@ -22,10 +23,9 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
-use wingfoil::adapters::ws::record::codec::{MAGIC, VERSION};
-use wingfoil::adapters::ws::record::segments::{Recording, hour_of, segment_name};
+use wingfoil::adapters::record::Direction;
 use wingfoil::adapters::ws::record::{
-    Manifest, Opened, Record, Recorder, Replay, ReplayError, Session,
+    Manifest, Opened, Record, Recorder, Replay, Session, WsRecordOps, WsReplayOps, manifest,
 };
 use wingfoil::adapters::ws::{
     WsBackoff, WsConfig, WsDirection, WsMessage, WsRedaction, WsStatus, WsTappedConnection,
@@ -34,15 +34,12 @@ use wingfoil::adapters::ws::{
 use wingfoil::prelude::*;
 use wingfoil::{NanoTime, RunFor, RunMode};
 
-use WsDirection::{Inbound, Outbound};
-
 /// Kept well under nextest's 10s `slow-timeout`.
 const RUN_FOR: Duration = Duration::from_millis(600);
 
 /// 2026-01-01T12:00:00Z.
 const T0: u64 = 1_767_268_800 * SECOND;
 const SECOND: u64 = 1_000_000_000;
-const HOUR: u64 = 3_600 * SECOND;
 
 fn at(offset: u64) -> NanoTime {
     NanoTime::new(T0 + offset)
@@ -65,10 +62,6 @@ impl TempDir {
 
     fn path(&self) -> &Path {
         &self.0
-    }
-
-    fn segment(&self, hour: u64) -> PathBuf {
-        self.0.join(segment_name(hour_of(at(hour * HOUR)), 0))
     }
 }
 
@@ -266,7 +259,7 @@ fn a_replay_computes_what_the_live_run_computed() {
     let server = PriceServer::start();
     let config = server.config();
     let recorder = Recorder::new(dir.path())
-        .and_then(|r| r.describing(Manifest::new(&config.url)))
+        .and_then(|r| r.describing(manifest(&config.url)))
         .expect("recorder");
 
     let g = GraphBuilder::new();
@@ -288,9 +281,10 @@ fn a_replay_computes_what_the_live_run_computed() {
     );
 
     let opened = Replay::new(dir.path()).open().expect("open");
-    let manifest = opened.manifest().expect("described");
-    assert_eq!(manifest.frames, recorder.frames());
-    assert!(manifest.endpoint.contains("/prices"));
+    let described = opened.manifest().expect("described");
+    assert_eq!(described.transport, "ws");
+    assert_eq!(described.frames, recorder.frames());
+    assert!(described.endpoint.contains("/prices"));
     assert_eq!(replay_prices(&opened), live);
 
     // And what it sent: a recording *of the replay* is the same recording.
@@ -307,7 +301,7 @@ fn a_replay_computes_what_the_live_run_computed() {
         recorded
             .iter()
             .filter_map(Record::frame)
-            .any(|frame| frame.direction == Outbound),
+            .any(|frame| frame.direction == Direction::Outbound),
         "the graph's own frames are in there"
     );
     assert_eq!(records_in(again.path()), recorded);
@@ -345,14 +339,14 @@ fn a_session_records_and_then_replays_through_the_same_call() {
     };
     assert!(opened.manifest().is_some(), "described without being asked");
     let recorded = records(opened).expect("records");
-    let sent: Vec<&WsMessage> = recorded
+    let sent: Vec<WsMessage> = recorded
         .iter()
         .filter_map(Record::frame)
-        .filter(|frame| frame.direction == Outbound)
-        .map(|frame| &frame.message)
+        .filter(|frame| frame.direction == Direction::Outbound)
+        .map(|frame| frame.clone().try_into().expect("a ws message"))
         .collect();
-    assert!(sent.contains(&&"***".into()), "{sent:?}");
-    assert!(!sent.contains(&&r#"{"op":"hello"}"#.into()), "{sent:?}");
+    assert!(sent.contains(&"***".into()), "{sent:?}");
+    assert!(!sent.contains(&r#"{"op":"hello"}"#.into()), "{sent:?}");
     assert_eq!(run(session), live);
 }
 
@@ -366,8 +360,8 @@ fn write(dir: &Path, session: &[(u64, Result<u64, WsStatus>)]) {
     let recorder = Recorder::new(dir).expect("recorder");
     for (offset, record) in session {
         match record {
-            Ok(seq) => recorder.frame(at(*offset), Inbound, &px(*seq).into()),
-            Err(status) => recorder.status(at(*offset), *status),
+            Ok(seq) => recorder.ws_message(at(*offset), WsDirection::Inbound, &px(*seq).into()),
+            Err(status) => recorder.ws_status(at(*offset), *status),
         }
         .expect("record");
     }
@@ -420,142 +414,6 @@ fn a_replay_delivers_bursts_and_boundaries_at_their_recorded_times() {
 }
 
 #[test]
-fn a_recording_of_one_record_replays() {
-    let dir = TempDir::new();
-    write(dir.path(), &[(0, Ok(1))]);
-    assert_eq!(
-        replay_prices(&open(dir.path())),
-        expected(&[(0, "1 -> 101.5")])
-    );
-}
-
-#[test]
-fn a_replay_runs_on_across_an_hour() {
-    let dir = TempDir::new();
-    write(
-        dir.path(),
-        &[
-            (0, UP),
-            (HOUR - 1, Ok(1)),
-            (HOUR, Ok(2)),
-            // Nothing at all in the hour between.
-            (3 * HOUR, Ok(3)),
-        ],
-    );
-    let opened = open(dir.path());
-    assert_eq!(opened.segments(), 4);
-    assert_eq!(
-        replay_prices(&opened),
-        expected(&[
-            (0, "Connected"),
-            (HOUR - 1, "1 -> 101.5"),
-            (HOUR, "1 -> 204"),
-            (3 * HOUR, "1 -> 307.5"),
-        ])
-    );
-}
-
-/// A bounded buffer smaller than a burst neither deadlocks nor splits it.
-#[test]
-fn a_small_buffer_changes_nothing() {
-    let dir = TempDir::new();
-    let session: Vec<_> = (0..200).map(|i| (i / 50, Ok(1))).collect();
-    write(dir.path(), &session);
-    let small = Replay::new(dir.path())
-        .buffer_frames(1)
-        .open()
-        .expect("open");
-    assert_eq!(
-        replay_prices(&small),
-        expected(&[
-            (0, "50 -> 5075"),
-            (1, "50 -> 10150"),
-            (2, "50 -> 15225"),
-            (3, "50 -> 20300"),
-        ])
-    );
-}
-
-#[test]
-fn a_window_replays_only_what_it_asked_for() {
-    let dir = TempDir::new();
-    write(
-        dir.path(),
-        &[
-            (0, UP),
-            (1, Ok(1)),
-            (HOUR, DOWN),
-            (HOUR + 10, UP),
-            (HOUR + 20, Ok(2)),
-            (HOUR + 30, Ok(3)),
-            (HOUR + 40, Ok(4)),
-            (2 * HOUR, Ok(5)),
-        ],
-    );
-    // From a connect, to between two frames: exactly that.
-    let opened = Replay::new(dir.path())
-        .between(at(HOUR + 10), at(HOUR + 35))
-        .open()
-        .expect("open");
-    assert_eq!(opened.segments(), 1, "one hour of three is decompressed");
-    let session = expected(&[
-        (HOUR + 10, "Connected"),
-        (HOUR + 20, "1 -> 102.5"),
-        (HOUR + 30, "1 -> 206"),
-    ]);
-    assert_eq!(replay_prices(&opened), session);
-
-    // From inside the session, even in a later segment: its connect comes too.
-    let inside = Replay::new(dir.path())
-        .between(at(HOUR + 25), at(HOUR + 35))
-        .open()
-        .expect("open");
-    assert_eq!(replay_prices(&inside), session);
-    let later = Replay::new(dir.path())
-        .between(at(2 * HOUR), at(3 * HOUR))
-        .open()
-        .expect("open");
-    assert_eq!(later.span().start, at(HOUR + 10));
-}
-
-#[test]
-fn a_window_with_nothing_in_it_is_refused() {
-    let dir = TempDir::new();
-    write(dir.path(), &[(100, Ok(1)), (200, Ok(2))]);
-    let open = |from, to| Replay::new(dir.path()).between(from, to).open();
-    assert!(matches!(
-        open(at(2 * HOUR), at(3 * HOUR)),
-        Err(ReplayError::NoSegmentsInWindow { .. })
-    ));
-    assert!(matches!(
-        open(at(110), at(190)),
-        Err(ReplayError::EmptyWindow { .. })
-    ));
-}
-
-/// A graph with a timer of its own: the run ends when the recording does, plus
-/// the tail, rather than ticking on through empty time.
-#[test]
-fn a_tail_lets_a_timer_fire_after_the_last_record() {
-    let dir = TempDir::new();
-    write(dir.path(), &[(0, UP), (100, Ok(1))]);
-    for (tail, ticks) in [(0, 2), (100, 3), (250, 4)] {
-        let opened = Replay::new(dir.path())
-            .tail(Duration::from_nanos(tail))
-            .open()
-            .expect("open");
-        let g = GraphBuilder::new();
-        let _connection = opened.replay(&g);
-        let count = g.ticker(Duration::from_nanos(100)).count();
-        let mut runner = g.build();
-        runner
-            .run(opened.run_mode(), opened.run_for())
-            .expect("replay");
-        assert_eq!(runner.value(&count), ticks, "tail {tail}");
-    }
-}
-
-#[test]
 fn two_recordings_replay_in_one_graph_from_the_earlier_start() {
     let (a, b) = (TempDir::new(), TempDir::new());
     write(a.path(), &[(0, UP), (10, Ok(1)), (30, Ok(2))]);
@@ -568,180 +426,55 @@ fn two_recordings_replay_in_one_graph_from_the_earlier_start() {
     assert_eq!(logs.1.take(), replay_prices(&b));
 }
 
+/// A recording some other transport wrote is refused, saying whose it is.
 #[test]
-fn a_run_mode_that_cannot_replay_it_is_refused_when_the_graph_starts() {
+fn a_recording_another_transport_wrote_is_refused() {
     let dir = TempDir::new();
-    write(dir.path(), &[(0, UP), (10, Ok(1))]);
-    let opened = open(dir.path());
-    for (run_mode, why) in [
-        (RunMode::RealTime, "no live timeline"),
-        (
-            RunMode::HistoricalFrom(at(1)),
-            "no later than its first record",
-        ),
-    ] {
-        opened.accepts(run_mode).expect_err("asked early");
-        let g = GraphBuilder::new();
-        let _connection = opened.replay(&g);
-        let err = g
-            .build()
-            .run(run_mode, RunFor::Cycles(1))
-            .expect_err("refused");
-        assert!(format!("{err:#}").contains(why), "{err:#}");
-    }
-    opened.accepts(opened.run_mode()).expect("its own");
-}
-
-// ---------------------------------------------------------------------------
-// Recordings that ended badly
-// ---------------------------------------------------------------------------
-
-/// Record `frames` prices from `hour` on, flushed as it goes, then cut the
-/// segment off: a recorder that was killed.
-fn write_torn(dir: &TempDir, hour: u64, frames: u64) {
     let recorder = Recorder::new(dir.path())
-        .expect("recorder")
-        .flushing_every(Duration::from_nanos(100));
-    for i in 0..frames {
-        recorder
-            .frame(at(hour * HOUR + i), Inbound, &px(i).into())
-            .expect("record");
-    }
-    recorder.close().expect("close");
-    let path = dir.segment(hour);
-    let bytes = std::fs::read(&path).expect("read");
-    std::fs::write(&path, &bytes[..bytes.len() - 10]).expect("truncate");
-}
-
-#[test]
-fn a_truncated_last_segment_replays_up_to_the_tear() {
-    let dir = TempDir::new();
-    write_torn(&dir, 0, 1_050);
-    let records = records_in(dir.path());
-    assert!(
-        (1_000..1_050).contains(&records.len()),
-        "everything but part of the last flush: {}",
-        records.len()
-    );
-}
-
-/// Killed between creating a segment and writing anything to it.
-#[test]
-fn an_empty_last_segment_does_not_shorten_the_replay() {
-    let dir = TempDir::new();
-    write(dir.path(), &[(0, UP), (100, Ok(1))]);
-    std::fs::write(dir.segment(1), []).expect("write");
-    let opened = open(dir.path());
-    assert_eq!(opened.segments(), 2);
-    assert_eq!(opened.span().end, at(100));
-    assert_eq!(replay_prices(&opened).len(), 2);
-}
-
-/// Killed, and restarted into the next hour: the outage is logged, and the
-/// replay carries on after it.
-#[test]
-fn a_restart_after_a_tear_replays_on() {
-    let dir = TempDir::new();
-    write_torn(&dir, 0, 1_050);
-    write(dir.path(), &[(HOUR, UP), (HOUR + 1, Ok(7))]);
-    let records = records_in(dir.path());
-    assert!(records.len() > 1_000);
-    assert_eq!(records.last().expect("some").time(), at(HOUR + 1));
-}
-
-#[test]
-fn a_hole_is_refused() {
-    let dir = TempDir::new();
-    write(dir.path(), &[(0, Ok(1)), (HOUR, Ok(2)), (2 * HOUR, Ok(3))]);
-    std::fs::remove_file(dir.segment(1)).expect("lose an hour");
-    let err = Replay::new(dir.path()).open().expect_err("refused");
-    assert!(
-        matches!(err, ReplayError::MissingHours { missing: 1, .. }),
-        "{err:#?}"
-    );
-}
-
-/// Damage in the middle is found while replaying, and fails the run.
-#[test]
-fn damage_fails_the_run() {
-    let dir = TempDir::new();
-    write(dir.path(), &[(0, Ok(1)), (HOUR, Ok(2)), (2 * HOUR, Ok(3))]);
-    let path = dir.segment(1);
-    let mut bytes = std::fs::read(&path).expect("read");
-    let last = bytes.len() - 1;
-    bytes[last] ^= 0xff;
-    std::fs::write(&path, bytes).expect("rot");
-    let err = records(&open(dir.path())).expect_err("fails");
-    assert!(format!("{err:#}").contains("damage"), "{err:#}");
-}
-
-#[test]
-fn an_unknown_format_version_is_refused() {
-    // In a segment. Found while looking for the span, so nothing is readable; and
-    // by the run, when an earlier segment is.
-    let future = |path: &Path| {
-        let mut raw = MAGIC.to_vec();
-        raw.extend_from_slice(&(VERSION + 1).to_le_bytes());
-        std::fs::write(path, zstd::encode_all(raw.as_slice(), 3).expect("zstd")).expect("write");
-    };
-    let dir = TempDir::new();
-    write(dir.path(), &[(0, Ok(1))]);
-    future(&dir.segment(1));
-    let err = records(&open(dir.path())).expect_err("refused");
-    assert!(
-        format!("{err:#}").contains("format version 2, this build reads 1..=1"),
-        "{err:#}"
-    );
-    let opened = Recording::open(&dir.segment(1)).map(|_| ());
-    assert!(matches!(
-        opened,
-        Err(ReplayError::UnsupportedVersion { found: 2, .. })
-    ));
-
-    // In the manifest.
-    let dir = TempDir::new();
-    write(dir.path(), &[(0, Ok(1))]);
-    std::fs::write(Manifest::path(dir.path()), r#"{"format_version":2}"#).expect("write");
-    let err = Replay::new(dir.path()).open().expect_err("refused");
-    assert!(
-        matches!(err, ReplayError::UnsupportedVersion { found: 2, .. }),
-        "{err:#?}"
-    );
-}
-
-#[test]
-fn a_manifest_carries_the_callers_own_fields_to_the_replay() {
-    let dir = TempDir::new();
-    let ext = serde_json::json!({"feed": "prices", "depth": 10, "topics": ["a", "b"]});
-    let recorder = Recorder::new(dir.path())
-        .and_then(|r| r.describing(Manifest::new("ws://feed.example").with_ext(ext.clone())))
+        .and_then(|r| r.describing(Manifest::new("other", "feed.example")))
         .expect("recorder");
     recorder
-        .frame(at(0), Inbound, &px(1).into())
+        .frame(at(0), Direction::Inbound, 0, b"{}")
         .expect("record");
+
+    // Nor can a socket be recorded into a directory described as another's.
+    let g = GraphBuilder::new();
+    let session = Session::from(recorder.clone());
+    let connected = session.connect(&g, "ws://127.0.0.1:1", |_, _| WsRedaction::Keep);
+    assert!(connected.is_err_and(|e| e.to_string().contains("`other`")));
     recorder.close().expect("close");
 
-    let opened = open(dir.path());
-    let manifest = opened.manifest().expect("described");
-    assert_eq!(manifest.ext, ext);
-    assert_eq!(manifest.frames, 1);
+    let why = "written by the `other` transport, not `ws`";
+    let err = Session::replay(dir.path()).expect_err("refused at once");
+    assert!(err.to_string().contains(why), "{err:#}");
 
-    // Unreadable is refused, and absent is fine.
-    std::fs::write(Manifest::path(dir.path()), "{not json").expect("corrupt");
-    let err = Replay::new(dir.path()).open().expect_err("refused");
-    assert!(matches!(err, ReplayError::Manifest { .. }), "{err:#?}");
-    std::fs::remove_file(Manifest::path(dir.path())).expect("remove");
-    assert_eq!(replay_prices(&open(dir.path())).len(), 1);
+    let opened = open(dir.path());
+    let g = GraphBuilder::new();
+    let _connection = opened.replay(&g);
+    let err = g
+        .build()
+        .run(opened.run_mode(), opened.run_for())
+        .expect_err("refused when the graph starts");
+    assert!(format!("{err:#}").contains(why), "{err:#}");
 }
 
+/// A frame this binding did not write fails the run rather than being guessed at.
 #[test]
-fn a_directory_with_no_recording_in_it_says_so() {
+fn a_frame_that_is_neither_text_nor_binary_fails_the_run() {
     let dir = TempDir::new();
-    let open = || Replay::new(dir.path()).open();
-    assert!(matches!(open(), Err(ReplayError::Io { .. })));
-    std::fs::create_dir_all(dir.path()).expect("mkdir");
-    std::fs::write(dir.path().join("README"), "not a segment").expect("write");
-    assert!(matches!(open(), Err(ReplayError::NoSegments { .. })));
-    std::fs::write(dir.segment(0), []).expect("write");
-    assert!(matches!(open(), Err(ReplayError::NoReadableRecord { .. })));
+    let recorder = Recorder::new(dir.path())
+        .and_then(|r| r.describing(manifest("ws://feed.example")))
+        .expect("recorder");
+    recorder
+        .frame(at(0), Direction::Inbound, 9, b"{}")
+        .expect("record");
+    recorder.close().expect("close");
+    let opened = open(dir.path());
+    let g = GraphBuilder::new();
+    let _connection = opened.replay(&g);
+    let err = g
+        .build()
+        .run(opened.run_mode(), opened.run_for())
+        .expect_err("refused");
+    assert!(format!("{err:#}").contains("tagged 9"), "{err:#}");
 }

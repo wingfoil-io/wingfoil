@@ -261,19 +261,11 @@ use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use wingfoil::{NanoTime, RunMode};
 
 use crate::Burst;
+pub use crate::adapters::common::redact_url;
 use crate::async_source::{RunParams, produce_async};
 use crate::fluent::{GraphBuilder, Stream, StreamOps};
 use crate::op::{Activation, Ctx, Op, Tick};
 use wingfoil_derive::op;
-
-/// Query-parameter keys whose *values* [`redact_url`] masks.
-///
-/// Matched case-insensitively as substrings, so `apiKey`, `X-MBX-APIKEY` and
-/// `signature` are all covered by the stems below.
-const SECRET_QUERY_KEYS: &[&str] = &["key", "token", "secret", "sign", "pass", "auth", "cred"];
-
-/// What a mask replaces a secret with, in both userinfo and query values.
-const REDACTED: &str = "***";
 
 // ---------------------------------------------------------------------------
 // Values
@@ -553,62 +545,6 @@ impl From<String> for WsConfig {
     fn from(url: String) -> Self {
         WsConfig::new(url)
     }
-}
-
-/// Mask credentials in a WebSocket URL: userinfo and secret-looking query
-/// values.
-///
-/// Deliberately string-level rather than URL-parsing — it must never fail or
-/// change the URL's shape, because its only job is to make an error message
-/// safe to print. A string with no recognisable `scheme://` still has its query
-/// masked; only the userinfo step is skipped, since there is no authority to
-/// find one in.
-///
-/// Masking is **best effort**, not a guarantee: query values are matched
-/// against the [`SECRET_QUERY_KEYS`] stems, so a venue that names its signature
-/// parameter something short and unguessable (`?s=…`) will not be caught. Treat
-/// it as a defence against the common shapes, not a licence to log URLs freely.
-pub fn redact_url(url: &str) -> String {
-    let (base, query) = match url.split_once('?') {
-        Some((b, q)) => (b, Some(q)),
-        None => (url, None),
-    };
-
-    // Userinfo lives between "scheme://" and the next '@' *before* any '/'.
-    let masked_base = match base.split_once("://") {
-        Some((scheme, rest)) => {
-            let authority_end = rest.find('/').unwrap_or(rest.len());
-            let (authority, path) = rest.split_at(authority_end);
-            match authority.rsplit_once('@') {
-                Some((userinfo, host)) => {
-                    let user = userinfo.split_once(':').map_or(userinfo, |(u, _)| u);
-                    format!("{scheme}://{user}:{REDACTED}@{host}{path}")
-                }
-                None => base.to_owned(),
-            }
-        }
-        None => base.to_owned(),
-    };
-
-    let Some(query) = query else {
-        return masked_base;
-    };
-
-    let masked_query = query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((k, _)) if is_secret_key(k) => format!("{k}={REDACTED}"),
-            _ => pair.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("&");
-
-    format!("{masked_base}?{masked_query}")
-}
-
-fn is_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    SECRET_QUERY_KEYS.iter().any(|stem| key.contains(stem))
 }
 
 /// The backoff sleep before retry number `attempt` (1-based).

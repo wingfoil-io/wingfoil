@@ -12,7 +12,6 @@ use super::error::ReplayError;
 use super::frame::Record;
 use super::manifest::Manifest;
 use super::segments::{self, After, Planned, Recording};
-use crate::adapters::ws::{WsItem, WsTap, WsTappedConnection, replayed_connection};
 use crate::interp::StopHandle;
 
 /// Roughly how many bytes of frames the reader thread may hold ahead of the
@@ -52,17 +51,18 @@ impl Span {
 /// Nothing touches the disk until [`open`](Self::open).
 ///
 /// ```no_run
-/// use wingfoil::adapters::ws::record::Replay;
+/// use wingfoil::adapters::record::Replay;
 /// use wingfoil::prelude::*;
 ///
 /// # fn main() -> anyhow::Result<()> {
 /// let opened = Replay::new("recordings/today").open()?;
 ///
 /// let g = GraphBuilder::new();
-/// let connection = opened.replay(&g);
-/// // ... wire `connection` exactly as the live one, then:
+/// // A transport has something better: the connection it gives a live graph.
+/// let records = opened.records(&g);
+/// // ... wire `records`, then:
 /// g.build().run(opened.run_mode(), opened.run_for())?;
-/// # let _ = connection;
+/// # let _ = records;
 /// # Ok(())
 /// # }
 /// ```
@@ -142,7 +142,7 @@ impl Replay {
         let plan = segments::plan(&self.recording, window)?;
         let span = scan_span(&dir, &plan, window)?;
         log::info!(
-            "ws replay: {} segment(s) of {} over {} .. {}",
+            "replay: {} segment(s) of {} over {} .. {}",
             plan.len(),
             dir.display(),
             span.start,
@@ -175,7 +175,7 @@ impl Replay {
         Ok(Some(match connect {
             Some(connect) if connect < from => {
                 log::warn!(
-                    "ws replay: {from} is inside a session that connected at {connect}; \
+                    "replay: {from} is inside a session that connected at {connect}; \
                      replaying from there"
                 );
                 (connect, to)
@@ -183,7 +183,7 @@ impl Replay {
             Some(_) => (from, to),
             None => {
                 log::warn!(
-                    "ws replay: no connect is recorded at or before {from}; replaying from \
+                    "replay: no connect is recorded at or before {from}; replaying from \
                      there as asked, without the start of its session"
                 );
                 (from, to)
@@ -263,58 +263,86 @@ impl Opened {
         }
     }
 
-    /// The recorded connection: the same three parts
-    /// [`ws_connect_tapped`](crate::adapters::ws::ws_connect_tapped) gives a live
-    /// graph. Frames and transitions arrive at the engine times they were
-    /// recorded at, same-instant frames in one [`Burst`], and
-    /// [`sender`](WsTappedConnection::sender) accepts what the graph sends and
-    /// discards it.
+    /// Whether `transport` may replay this: whether its manifest names it, or it
+    /// has no manifest to say otherwise. Checked again when a
+    /// [`replay_as`](Self::replay_as) starts.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError::WrongTransport`] if it names another.
+    pub fn accepts_transport(&self, transport: &str) -> Result<(), ReplayError> {
+        match &self.manifest {
+            Some(manifest) if manifest.transport != transport => Err(ReplayError::WrongTransport {
+                dir: self.dir.clone(),
+                recorded: manifest.transport.clone(),
+                expected: transport.to_string(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every record as it was written, both directions and the session events
+    /// between them, at its recorded time, with same-instant records in one
+    /// [`Burst`]. Whichever transport wrote it: for tools that read a recording
+    /// rather than run a graph on it.
     ///
     /// The segments are read on a thread of their own as the graph consumes
     /// them, so a recording larger than memory is fine. Reading starts when the
     /// graph does; damage part-way through fails the run there.
-    pub fn replay(&self, g: &GraphBuilder) -> WsTappedConnection {
-        self.replay_tapped(g, WsTap::new(|_, _| Ok(())))
-    }
-
-    /// [`replay`](Self::replay), with a tap on it, which sees what a tap on the
-    /// live connection saw *plus* whatever this graph sends.
-    ///
-    /// That is how to check that a graph still sends what it sent when it was
-    /// recorded: tap the replay with another [`Recorder`](super::Recorder), or
-    /// compare against the outbound frames in [`records`](Self::records).
-    pub fn replay_tapped(&self, g: &GraphBuilder, tap: WsTap) -> WsTappedConnection {
-        let items = self.source(g, |record| match record {
-            Record::Frame(frame) if frame.is_inbound() => Some(WsItem::Message(frame.message)),
-            // What the live graph sent. This one sends its own.
-            Record::Frame(_) => None,
-            Record::Status { status, .. } => Some(WsItem::Status(status)),
-        });
-        replayed_connection(g, &items, tap)
-    }
-
-    /// Every record as it was written, both directions and the transitions
-    /// between them, at its recorded time. For tools that read a recording
-    /// rather than run a graph on it.
     pub fn records(&self, g: &GraphBuilder) -> Stream<Burst<Record>> {
-        self.source(g, Some)
+        self.source(g, None, |record| Ok(Some(record)))
     }
 
-    /// The reader thread, as a source. `convert` returns `None` for a record that
-    /// should not reach the graph.
-    fn source<T>(&self, g: &GraphBuilder, convert: fn(Record) -> Option<T>) -> Stream<Burst<T>>
+    /// [`records`](Self::records), for a transport to build its replay on: each
+    /// record as `convert` turns it into the transport's own item, or dropped
+    /// where that is `None`. A transport drops outbound frames, since the graph
+    /// being replayed sends its own.
+    ///
+    /// Bursts are of the items that are left, so an instant that held only dropped
+    /// records does not tick.
+    ///
+    /// The run fails if the recording was written by a transport other than
+    /// `transport` ([`accepts_transport`](Self::accepts_transport)), or with
+    /// [`ReplayError::Unconvertible`] at a record `convert` refuses. It should
+    /// refuse a [`tag`](super::Frame::tag) it does not know rather than guess.
+    /// `convert` runs on the reader thread.
+    pub fn replay_as<T, F>(
+        &self,
+        g: &GraphBuilder,
+        transport: &'static str,
+        convert: F,
+    ) -> Stream<Burst<T>>
     where
         T: Clone + Default + Send + 'static,
+        F: Fn(Record) -> anyhow::Result<Option<T>> + Clone + Send + 'static,
+    {
+        self.source(g, Some(transport), convert)
+    }
+
+    /// The reader thread, as a source.
+    fn source<T, F>(
+        &self,
+        g: &GraphBuilder,
+        transport: Option<&'static str>,
+        convert: F,
+    ) -> Stream<Burst<T>>
+    where
+        T: Clone + Default + Send + 'static,
+        F: Fn(Record) -> anyhow::Result<Option<T>> + Clone + Send + 'static,
     {
         let opened = self.clone();
         g.source(move |b| {
             let buffer = opened.buffer;
             b.source_at_start_with_params(Some(buffer), move |sender, run_mode, _, _| {
                 opened.accepts(run_mode)?;
+                if let Some(transport) = transport {
+                    opened.accepts_transport(transport)?;
+                }
                 let plan = opened.plan.clone();
                 let span = opened.span;
+                let convert = convert.clone();
                 std::thread::Builder::new()
-                    .name("ws-replay".into())
+                    .name("record-replay".into())
                     .spawn(move || {
                         deliver(&sender, |sender| pump(&plan, span, sender, convert));
                     })
@@ -383,7 +411,7 @@ fn deliver<T>(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(sender)));
     let err = match outcome {
         Ok(Ok(sent)) => {
-            log::info!("ws replay: {sent} record(s) replayed");
+            log::info!("replay: {sent} record(s) replayed");
             sender.close();
             return;
         }
@@ -394,9 +422,7 @@ fn deliver<T>(
                 .copied()
                 .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("no message");
-            anyhow!(
-                "ws replay: the reader panicked ({what}), so the recording is not fully replayed"
-            )
+            anyhow!("replay: the reader panicked ({what}), so the recording is not fully replayed")
         }
     };
     sender.send_error(err);
@@ -409,7 +435,7 @@ fn pump<T>(
     plan: &[Planned],
     span: Span,
     sender: &ChannelSender<T>,
-    convert: fn(Record) -> Option<T>,
+    convert: impl Fn(Record) -> anyhow::Result<Option<T>>,
 ) -> Result<u64, ReplayError> {
     let mut sent = 0;
     for planned in plan {
@@ -426,11 +452,16 @@ fn pump<T>(
                     return Ok(false);
                 }
                 last = Some(time);
-                let Some(value) = convert(record) else {
+                let converted = convert(record).map_err(|source| ReplayError::Unconvertible {
+                    path: planned.path.clone(),
+                    time,
+                    source,
+                })?;
+                let Some(value) = converted else {
                     continue;
                 };
                 if !sender.send_at(value, time) {
-                    log::debug!("ws replay: the graph is gone after {sent} record(s)");
+                    log::debug!("replay: the graph is gone after {sent} record(s)");
                     return Ok(false);
                 }
                 sent += 1;
@@ -440,6 +471,8 @@ fn pump<T>(
         match read_segment() {
             Ok(true) => {}
             Ok(false) => return Ok(sent),
+            // The segment is fine. It is the transport that cannot use it.
+            Err(err @ ReplayError::Unconvertible { .. }) => return Err(err),
             Err(err) => match planned.stopped(err, sent, last)? {
                 After::EndOfRecording => return Ok(sent),
                 After::NextSegment => {}
