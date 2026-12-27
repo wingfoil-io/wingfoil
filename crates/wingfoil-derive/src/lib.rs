@@ -3543,12 +3543,6 @@ fn node_lifecycle(def: &NitroDef, target: Target, idx: usize, hook: &str) -> Tok
     }
 }
 
-/// The dispatch line for one node: condition, forwarder cycle call, tick
-/// flag. The condition composes, per edge, a passive-mask guard
-/// (`__WF_OP_<M>_PASSIVE`, sample's data edge), plus the activation-const
-/// guards for busy-poll (`always`) and callback (`schedules`/`threaded`)
-/// activation — all consts, folded away after monomorphization for the ops
-/// that do not use them.
 /// The order a cycle dispatches the nodes in: ascending `(layer, index)`,
 /// where a node's layer is the longest path to it over every upstream edge,
 /// active or passive.
@@ -3577,6 +3571,12 @@ fn dispatch_order(def: &NitroDef) -> Vec<usize> {
     order
 }
 
+/// The dispatch line for one node: condition, forwarder cycle call, tick
+/// flag. The condition composes, per edge, a passive-mask guard
+/// (`__WF_OP_<M>_PASSIVE`, sample's data edge), plus the activation-const
+/// guards for busy-poll (`always`) and callback (`schedules`/`threaded`)
+/// activation — all consts, folded away after monomorphization for the ops
+/// that do not use them.
 fn node_dispatch(def: &NitroDef, target: Target, i: usize) -> TokenStream2 {
     let node = &def.nodes[i];
     let name = &node.name;
@@ -3802,7 +3802,9 @@ fn expand_nested(def: &NitroDef) -> TokenStream2 {
     }
     // An input sits at layer 0 whatever its depth in the outer graph, which the
     // island cannot see. So the island's order is the interpreted order of this
-    // sub-graph taken alone.
+    // sub-graph taken alone — the same as the flat wiring when the inputs are
+    // equally deep outside, and not otherwise (`tests/tier_dispatch_order.rs`
+    // pins both).
     for i in dispatch_order(def) {
         if !def.nodes[i].is_input() {
             body.push(node_dispatch(def, Target::Nested, i));
