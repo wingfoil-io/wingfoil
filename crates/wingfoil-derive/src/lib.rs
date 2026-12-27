@@ -3549,6 +3549,34 @@ fn node_lifecycle(def: &NitroDef, target: Target, idx: usize, hook: &str) -> Tok
 /// guards for busy-poll (`always`) and callback (`schedules`/`threaded`)
 /// activation — all consts, folded away after monomorphization for the ops
 /// that do not use them.
+/// The order a cycle dispatches the nodes in: ascending `(layer, index)`,
+/// where a node's layer is the longest path to it over every upstream edge,
+/// active or passive.
+///
+/// This is the interpreted `Runner`'s drain order (`interp.rs`,
+/// `Builder::build`), and matching it is the point. Wiring order is a valid
+/// schedule too — every node still runs after everything it reads, and every
+/// value comes out the same — but it orders two nodes with no path between
+/// them differently whenever their branches differ in depth. That is invisible
+/// to pure ops and visible to anything with a side effect: two sinks, or state
+/// one branch resets and another reads. The tiers would then disagree on what
+/// a program *does*, which is the one thing they must not.
+///
+/// Only the per-cycle dispatch follows this order. Declarations and
+/// `start` / `stop` / `teardown` stay in wiring order, as they are in the
+/// interpreted engine.
+fn dispatch_order(def: &NitroDef) -> Vec<usize> {
+    let mut layer = vec![0usize; def.nodes.len()];
+    for (i, node) in def.nodes.iter().enumerate() {
+        // `refs` only ever point backwards, so every upstream layer is final.
+        layer[i] = node.refs.iter().map(|&u| layer[u] + 1).max().unwrap_or(0);
+    }
+    let mut order: Vec<usize> = (0..def.nodes.len()).collect();
+    // Stable, so wiring order breaks ties within a layer.
+    order.sort_by_key(|&i| layer[i]);
+    order
+}
+
 fn node_dispatch(def: &NitroDef, target: Target, i: usize) -> TokenStream2 {
     let node = &def.nodes[i];
     let name = &node.name;
@@ -3659,9 +3687,11 @@ fn expand_compiled(def: &NitroDef) -> TokenStream2 {
     let mut teardowns = Vec::new();
     for (i, node) in def.nodes.iter().enumerate() {
         starts.push(node_start(Target::Compiled, i, node));
-        body.push(node_dispatch(def, Target::Compiled, i));
         stops.push(node_lifecycle(def, Target::Compiled, i, "stop"));
         teardowns.push(node_lifecycle(def, Target::Compiled, i, "teardown"));
+    }
+    for i in dispatch_order(def) {
+        body.push(node_dispatch(def, Target::Compiled, i));
     }
 
     let out_types: Vec<&Type> = def.outs.iter().map(|(_, t)| t).collect();
@@ -3767,9 +3797,16 @@ fn expand_nested(def: &NitroDef) -> TokenStream2 {
             continue;
         }
         starts.push(node_start(Target::Nested, i, node));
-        body.push(node_dispatch(def, Target::Nested, i));
         stops.push(node_lifecycle(def, Target::Nested, i, "stop"));
         teardowns.push(node_lifecycle(def, Target::Nested, i, "teardown"));
+    }
+    // An input sits at layer 0 whatever its depth in the outer graph, which the
+    // island cannot see. So the island's order is the interpreted order of this
+    // sub-graph taken alone.
+    for i in dispatch_order(def) {
+        if !def.nodes[i].is_input() {
+            body.push(node_dispatch(def, Target::Nested, i));
+        }
     }
 
     let in_names: Vec<&Ident> = def.inputs.iter().map(|(name, _)| name).collect();
@@ -4249,6 +4286,67 @@ mod tests {
             advice("feedback_loop").replace("feedback_loop", "feedback"),
             advice("feedback")
         );
+    }
+
+    /// A source or a combinator node for [`dispatch_order`], which reads
+    /// nothing of a node but its upstream indices.
+    fn node(name: &str, refs: &[usize]) -> NodeDef {
+        NodeDef {
+            name: Ident::new(name, Span::call_site()),
+            method: Some(Ident::new("map", Span::call_site())),
+            refs: refs.to_vec(),
+            plain: Vec::new(),
+            closure: None,
+            variadic: false,
+            turbofish: None,
+        }
+    }
+
+    fn order_of(nodes: Vec<NodeDef>) -> Vec<String> {
+        let def = NitroDef {
+            name: Ident::new("g", Span::call_site()),
+            wire_fn: parse_quote! { fn g() {} },
+            builder_by_ref: true,
+            inputs: Vec::new(),
+            outs: Vec::new(),
+            nodes,
+            passthrough: Vec::new(),
+        };
+        dispatch_order(&def)
+            .into_iter()
+            .map(|i| def.nodes[i].name.to_string())
+            .collect()
+    }
+
+    /// The compiled tiers dispatch by `(layer, index)`, the interpreted
+    /// engine's order: a node on a shallower branch runs before one wired
+    /// ahead of it on a deeper branch, and wiring order breaks ties.
+    #[test]
+    fn dispatch_order_is_by_layer_then_wiring_order() {
+        // src -> a1 -> a2 -> sink_a, and src -> b1 -> sink_b wired after.
+        let order = order_of(vec![
+            node("src", &[]),
+            node("a1", &[0]),
+            node("a2", &[1]),
+            node("b1", &[0]),
+            node("sink_a", &[2]),
+            node("sink_b", &[3]),
+        ]);
+        assert_eq!(order, ["src", "a1", "b1", "a2", "sink_b", "sink_a"]);
+    }
+
+    /// A node's layer is its *longest* path, so a join sits below its deepest
+    /// input and never ahead of something it reads.
+    #[test]
+    fn dispatch_order_puts_a_join_below_its_deepest_input() {
+        let order = order_of(vec![
+            node("src", &[]),
+            node("deep1", &[0]),
+            node("deep2", &[1]),
+            node("join", &[0, 2]),
+            node("side", &[0]),
+        ]);
+        assert_eq!(order, ["src", "deep1", "side", "deep2", "join"]);
     }
 
     fn params(names: &[&str]) -> Vec<Ident> {
