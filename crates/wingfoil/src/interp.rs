@@ -15,13 +15,18 @@
 //! callback-activated ops (tickers, `delay` pops, feedback source, channel
 //! replay) — then propagates the tick frontier forward: a node that ticks
 //! marks its active downstream neighbours dirty. The work set drains in
-//! ascending node **index** order (an index min-heap); wiring order is a valid
-//! topological order over *all* edges — active and passive, since the fluent
-//! API forces a stream to exist before it is referenced — so each node fires
-//! exactly once after everything it reads. This is glitch-free, gives results
-//! **identical** to legacy wingfoil (and byte-identical to the previous
-//! full-index sweep it replaces), but per-cycle work is proportional to the
-//! nodes that actually fire, not the graph size `N`.
+//! ascending **`(layer, index)`** order, a node's layer being the longest path
+//! to it over *all* upstream edges, active and passive. Every node sits in a
+//! layer above everything it reads, so each fires exactly once after all of
+//! it. This is glitch-free and gives **values** identical to legacy wingfoil
+//! and to the full-index sweep it replaces, but per-cycle work is proportional
+//! to the nodes that actually fire, not the graph size `N`.
+//!
+//! Layer order is also the order **side effects** happen in, and it is not
+//! wiring order: of two nodes with no path between them, the one on the
+//! shallower branch runs first, and wiring order only breaks a tie. The
+//! `nitro!` tiers emit the same schedule (`dispatch_order` in
+//! `wingfoil-derive`), pinned by `tests/tier_dispatch_order.rs`.
 //!
 //! Value slots are reached only through [`SlotRef<T>`] — the frozen access
 //! boundary between ops and the value store. Each `SlotRef` wraps an individual
@@ -2593,11 +2598,13 @@ impl Builder {
         // The work set drains by ascending **`(layer, index)`** (see
         // `Runner::run`), where `layer[i]` is the longest path to `i` over
         // *all* upstream edges — active and passive. This is legacy wingfoil's
-        // layer-order dispatch (`dirty_nodes_by_layer`, `graph.rs:205`); for a
-        // statically wired graph index order is already a valid layer order, so
-        // `(layer, index)` is a linear extension of the read relation identical
-        // to the old pure-index order (the `Dispatch::FullSweep` oracle pins
-        // this). The explicit `layer` is what lets *dynamic* additions splice a
+        // layer-order dispatch (`dirty_nodes_by_layer`, `graph.rs:205`). Like
+        // pure index order it is a linear extension of the read relation, so
+        // the two compute the same values (the `Dispatch::FullSweep` oracle
+        // pins that). It is not the same order: two nodes with no path between
+        // them drain shallowest-first here and in wiring order there, which
+        // shows in side effects. The `nitro!` tiers follow this order, not the
+        // oracle's. The explicit `layer` is what lets *dynamic* additions splice a
         // new node beneath an existing lower-indexed caller: `fix_layers` bumps
         // the caller's layer above the new node so it still drains after it —
         // the reorder index order alone cannot express.
@@ -2699,8 +2706,12 @@ fn next_occupied_layer(
     }
 }
 
-/// Which dispatch strategy [`Runner::run`] uses. Both produce **identical**
-/// observable results; they differ only in per-cycle cost.
+/// Which dispatch strategy [`Runner::run`] uses. Both produce **identical
+/// values** on every stream; they differ in per-cycle cost, and in the order
+/// two nodes with no path between them run within a cycle —
+/// [`Sparse`](Dispatch::Sparse) takes the shallower branch first,
+/// [`FullSweep`](Dispatch::FullSweep) follows wiring order. That only shows in
+/// side effects, and `Sparse` is the order every tier is held to.
 ///
 /// [`Sparse`](Dispatch::Sparse) — the default and production path — drives a
 /// dirty-list seeded from the tick frontier, so per-cycle work is proportional
