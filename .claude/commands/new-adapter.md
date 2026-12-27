@@ -151,9 +151,11 @@ So the backtest is the same graph with `arrow_read` in place of the live
 factory. What the adapter owes that pattern is **one stream to capture**: if it
 hands out several outputs from one connection (frames and a status stream),
 also expose the multiplexed stream they are split from, as `ws_items` does. Two
-outputs captured to two files replay through two readers, and a frame and a
-transition that arrived in one cycle lose their order. The
-`ws_capture` example is the worked case.
+outputs captured to two files replay through two readers at the right engine
+times, but when a frame and a transition share a cycle the graph can see them
+the other way round from live (measured on `ws`: every run). One captured
+stream through the adapter's own split cannot differ. The `ws_capture` example
+is the worked case.
 
 ### A run-mode-dependent policy is resolved at graph `start`, not at construction
 

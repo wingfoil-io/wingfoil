@@ -13,8 +13,9 @@
 //! file cut off by a crash still reads back.
 //!
 //! The stream to capture is [`ws_items`]: the connection as one stream, frames
-//! and status transitions together. One stream keeps a transition and a frame
-//! that arrive in the same cycle in their order.
+//! and status transitions together. Captured apart and replayed by two readers,
+//! a `Connected` and the frame that shares its cycle reach the graph the other
+//! way round.
 //!
 //! The example is self-contained. It starts a small WebSocket server in-process
 //! that publishes made-up prices and hangs up once along the way. [`wire`] is

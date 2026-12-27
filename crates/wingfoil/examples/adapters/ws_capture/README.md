@@ -16,7 +16,7 @@ source swapped:
 
 The [`arrow`](../arrow/) sink is the one to capture with. It puts every tick on
 disk as it happens, and a file cut off by a crash still reads back to its last
-complete tick. For a long-running capture use `arrow_write_partitioned`, which
+complete batch (a tick, unless one tick holds more than `batch_size` rows). For a long-running capture use `arrow_write_partitioned`, which
 rolls to a new file by hour or day, and give each run its own
 `ArrowWriteOptions::file_name` so that a restart does not overwrite the hour it
 restarted in.
@@ -70,18 +70,30 @@ let replayed = wire(&items);
 g.build().run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)?;
 ```
 
-Capture `ws_items` rather than the frames and the status separately. A
-transition and a frame can arrive in the same cycle, and one stream keeps them
-in their order; two files replayed by two readers would not.
+Capture `ws_items` rather than the frames and the status separately.
+`Connected` and the first frame after it often arrive in the same cycle, and
+live the graph sees the status first. Two files replayed by two readers deliver
+them at the same engine time but the frame first, and this graph's average then
+restarts one price late. One stream through the same split cannot differ.
 
-What a replay reproduces is the run's **inputs**, at the engine times they
-arrived. Anything the live graph did on a `ticker` is driven by the replay's own
-timers, at their own instants.
+What a replay reproduces is the run's **inbound** traffic, at the engine times
+it arrived. Two things are outside it:
+
+- **Timers.** Anything the live graph did on a `ticker` is driven by the
+  replay's own timers, at their own instants.
+- **What the graph sent.** A graph that uses `ws_send` leaves it unwired in the
+  replay; capture the stream it sends, the same way, if the backtest needs it.
+
+`Row` holds text frames only, which is all this feed sends. A feed with binary
+frames needs a bytes column, or its binary frames replay as empty text.
 
 ## Output
 
 The example compares the two runs itself, engine times included, and fails if
-they differ.
+they differ. The replayed half is deterministic given the capture. The live half
+is a realtime run: on a stalled machine a status line can swap with the price
+beside it, or the session can be cut short, and the replayed half then shows the
+same thing.
 
 ```text
 == live, capturing

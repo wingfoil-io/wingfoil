@@ -23,8 +23,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use wingfoil::adapters::ws::{
-    WsBackoff, WsConfig, WsItem, WsItemOps, WsMessage, WsSinkOps, WsStatus, ws_connect, ws_items,
-    ws_sub,
+    WsBackoff, WsConfig, WsItem, WsMessage, WsSinkOps, WsStatus, ws_connect, ws_items, ws_sub,
 };
 use wingfoil::prelude::*;
 use wingfoil::{NanoTime, RunFor, RunMode};
@@ -880,6 +879,7 @@ fn ws_items_carries_frames_and_transitions_in_the_order_they_happened() -> anyho
 fn a_captured_session_replays_as_it_ran() -> anyhow::Result<()> {
     use serde::{Deserialize, Serialize};
     use wingfoil::adapters::arrow::{ArrowSinkOps, arrow_read};
+    use wingfoil::adapters::ws::WsItemOps;
 
     /// An item as a flat row: `frame`, or the status, in `kind`.
     #[derive(Clone, Default, Serialize, Deserialize)]

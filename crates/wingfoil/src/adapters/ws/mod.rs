@@ -20,17 +20,19 @@
 //!
 //! - **Sources** — the free builder functions [`ws_sub`] (frames only) and
 //!   [`ws_connect`] (frames + on-graph [`WsStatus`] + an outbound
-//!   [`WsSender`]) on a [`GraphBuilder`].
+//!   [`WsSender`]) on a [`GraphBuilder`], and [`ws_items`], the one stream
+//!   both are split from.
 //! - **Sink** — the [`WsSinkOps`] extension trait, enabled with
 //!   `use wingfoil::adapters::ws::WsSinkOps;`, which pushes graph values out
 //!   over the same connection.
 //!
 //! # Realtime only
 //!
-//! A live socket has no historical timeline to replay, so both factories
-//! **reject [`RunMode::HistoricalFrom`] at wiring** (register B2) rather than
-//! deadlocking the run. Record frames to a file or a `market` fixture and
-//! replay *that* for a deterministic backtest.
+//! A live socket has no historical timeline to replay, so every factory
+//! **rejects [`RunMode::HistoricalFrom`] at wiring** (register B2) rather than
+//! deadlocking the run. For a deterministic backtest, capture [`ws_items`] with
+//! a file sink and replay *that* — see [`ws_items`] and the `ws_capture`
+//! example.
 //!
 //! # The connection loop
 //!
@@ -569,9 +571,8 @@ impl WsSender {
 /// Frames and status, multiplexed onto one channel so their relative order
 /// survives the trip to the graph.
 ///
-/// Public only because the demultiplexing ops are — [`ws_sub`] and
-/// [`ws_connect`] split this apart for you, and neither returns it. Reach for
-/// it through [`ws_items`], to capture a session or to replay one.
+/// [`ws_sub`] and [`ws_connect`] split this apart for you. [`ws_items`] returns
+/// it whole, to capture a session or to replay one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WsItem {
     /// A data frame from the venue.
@@ -644,9 +645,20 @@ pub fn ws_connect(
 /// [`ws_sub`] and [`ws_connect`] are this followed by
 /// [`WsItemOps::ws_messages`] / [`WsItemOps::ws_status`]. Take it directly to
 /// **capture a session for replay**: write this one stream with any sink, and in
-/// the backtest read it back and apply the same two splitters. One stream keeps
-/// a transition and a frame that arrive in the same cycle in their order, which
-/// two separately captured streams would not. See the `ws_capture` example.
+/// the backtest read it back and apply the same two splitters. See the
+/// `ws_capture` example.
+///
+/// Capture this rather than the frames and the status separately. A transition
+/// and a frame often share a cycle (`Connected` and the first frame after it),
+/// and live the status half of the split runs first. Two files replayed by two
+/// readers deliver them at the same engine time but the frame first, so a graph
+/// that resets on `Connected` computes something else. One stream through the
+/// same split cannot differ. It also holds every transition, where the status
+/// half keeps only the latest in a cycle.
+///
+/// What the graph sends is not part of it: capture the stream given to
+/// [`WsSinkOps::ws_send`] the same way if a backtest needs it, and leave the
+/// send unwired in the replay.
 ///
 /// # Errors
 ///
