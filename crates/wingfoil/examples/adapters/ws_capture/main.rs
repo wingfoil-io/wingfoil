@@ -14,8 +14,8 @@
 //!
 //! The stream to capture is [`ws_items`]: the connection as one stream, frames
 //! and status transitions together. Captured apart and replayed by two readers,
-//! a `Connected` and the frame that shares its cycle reach the graph the other
-//! way round.
+//! a `Connected` and the frame that shares its cycle can reach the graph the
+//! other way round.
 //!
 //! The example is self-contained. It starts a small WebSocket server in-process
 //! that publishes made-up prices and hangs up once along the way. [`wire`] is

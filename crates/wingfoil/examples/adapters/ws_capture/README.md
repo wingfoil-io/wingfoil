@@ -73,8 +73,10 @@ g.build().run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)?;
 Capture `ws_items` rather than the frames and the status separately.
 `Connected` and the first frame after it often arrive in the same cycle, and
 live the graph sees the status first. Two files replayed by two readers deliver
-them at the same engine time but the frame first, and this graph's average then
-restarts one price late. One stream through the same split cannot differ.
+them at the same engine time, but which the graph sees first then depends on
+how each replayed branch is wired. With one extra operator on the status branch
+the frame came first, and this graph's average restarted one price late. One
+stream through the same split cannot differ.
 
 What a replay reproduces is the run's **inbound** traffic, at the engine times
 it arrived. Two things are outside it:

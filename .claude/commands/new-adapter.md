@@ -153,8 +153,9 @@ hands out several outputs from one connection (frames and a status stream),
 also expose the multiplexed stream they are split from, as `ws_items` does. Two
 outputs captured to two files replay through two readers at the right engine
 times, but when a frame and a transition share a cycle the graph can see them
-the other way round from live (measured on `ws`: every run). One captured
-stream through the adapter's own split cannot differ. The `ws_capture` example
+the other way round from live: within a cycle the interpreted engine runs the
+shallower branch first, so the order follows how each replayed branch is wired
+(#1087). One captured stream through the adapter's own split cannot differ. The `ws_capture` example
 is the worked case.
 
 ### A run-mode-dependent policy is resolved at graph `start`, not at construction

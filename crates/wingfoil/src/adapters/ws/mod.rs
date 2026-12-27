@@ -651,10 +651,12 @@ pub fn ws_connect(
 /// Capture this rather than the frames and the status separately. A transition
 /// and a frame often share a cycle (`Connected` and the first frame after it),
 /// and live the status half of the split runs first. Two files replayed by two
-/// readers deliver them at the same engine time but the frame first, so a graph
-/// that resets on `Connected` computes something else. One stream through the
-/// same split cannot differ. It also holds every transition, where the status
-/// half keeps only the latest in a cycle.
+/// readers deliver them at the same engine time, but which the graph then sees
+/// first depends on how each replayed branch happens to be wired, not on the
+/// live run: one extra operator on the status branch and a graph that resets on
+/// `Connected` computes something else. One stream through the same split
+/// cannot differ. It also holds every transition, where the status half keeps
+/// only the latest in a cycle.
 ///
 /// What the graph sends is not part of it: capture the stream given to
 /// [`WsSinkOps::ws_send`] the same way if a backtest needs it, and leave the
