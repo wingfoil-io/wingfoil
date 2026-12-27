@@ -40,6 +40,7 @@ adapter: Claude Code loads a nested `CLAUDE.md` only when it reads a file
 | [parquet](parquet/CLAUDE.md) | `parquet/` | `parquet` (implies `arrow`) | **wingfoil-only** |
 | [postgres](postgres/CLAUDE.md) | `postgres/` | `postgres` | yes |
 | [prometheus](prometheus/CLAUDE.md) | `prometheus/` | `prometheus` | yes |
+| [record](record/CLAUDE.md) | `record/` | `record` | **wingfoil-only** |
 | [redis](redis/CLAUDE.md) | `redis/` | `redis` | yes |
 | [statistics](statistics/CLAUDE.md) | `statistics/` | `statistics` | yes (same path) |
 | [web](web/CLAUDE.md) | `web/` | `web` (+ `web-tls`) | yes |
@@ -47,7 +48,7 @@ adapter: Claude Code loads a nested `CLAUDE.md` only when it reads a file
 | [zmq](zmq/CLAUDE.md) | `zmq/` | `zmq` | yes |
 
 `common.rs` is not an adapter: it holds the shared `Sym`/`SymbolInterner` and
-`TimeWindow`/`WindowFilter` (always compiled) and the `compute_time_slices` /
+`TimeWindow`/`WindowFilter` and `redact_url` (always compiled) and the `compute_time_slices` /
 `compute_validated_time_slices` slicer (gated
 `#[cfg(any(feature = "postgres", feature = "kdb"))]`) used by the
 time-partitioned readers. A third time-sliced reader **widens that gate**, it
@@ -107,7 +108,7 @@ adapter needing interned symbols **uses this one**; it does not add a second.
    `@pytest.mark.requires_<name>` group is deselected by `addopts` and runs in
    the adapter's own workflow.
 
-`arrow`, `augurs`, `csv`, `execution`, `lines`, `market`, `parquet`, `statistics`, `ws` and `cache` have no
+`arrow`, `augurs`, `csv`, `execution`, `lines`, `market`, `parquet`, `record`, `statistics`, `ws` and `cache` have no
 tier 2 — no service to stand up. (`ws`, like `web`, tests against a loopback
 server it starts itself.) `statistics` is also the one adapter whose tier-1
 tests are a *set* rather than a single `<name>_adapter.rs`: six files split by

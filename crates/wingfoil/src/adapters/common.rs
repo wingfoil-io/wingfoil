@@ -1,9 +1,10 @@
 //! Helpers shared across I/O adapters — the wingfoil port of the legacy
 //! `wingfoil::adapters::common` module.
 //!
-//! Two things live here unconditionally: the interned-symbol pair
-//! ([`Sym`] / [`SymbolInterner`]) and the out-of-window row filter used by
-//! historical/replay sources.
+//! Three things live here unconditionally: the interned-symbol pair
+//! ([`Sym`] / [`SymbolInterner`]), the out-of-window row filter used by
+//! historical/replay sources, and [`redact_url`], which masks the credentials in
+//! a URL that is about to be logged or written down.
 //!
 //! # Interned symbols
 //!
@@ -24,7 +25,7 @@
 //! etc.) can over-read its bounds, so it should pass each emitted row through a
 //! [`WindowFilter`] first.
 //!
-//! The `Sym` and `WindowFilter` surfaces are **always compiled** (no feature
+//! The `Sym`, `WindowFilter` and `redact_url` surfaces are **always compiled** (no feature
 //! gate) so any adapter can use them without touching feature flags, and they
 //! stay *out* of the [`prelude`](crate::prelude):
 //! reach for them with
@@ -681,6 +682,71 @@ mod tests {
     }
 }
 
+/// Query-parameter keys whose *values* [`redact_url`] masks.
+///
+/// Matched case-insensitively as substrings, so `apiKey`, `X-MBX-APIKEY` and
+/// `signature` are all covered by the stems below.
+const SECRET_QUERY_KEYS: &[&str] = &["key", "token", "secret", "sign", "pass", "auth", "cred"];
+
+/// What a mask replaces a secret with, in both userinfo and query values.
+const REDACTED: &str = "***";
+
+/// Mask credentials in a URL: userinfo and secret-looking query
+/// values.
+///
+/// Deliberately string-level rather than URL-parsing — it must never fail or
+/// change the URL's shape, because its only job is to make an error message
+/// safe to print. A string with no recognisable `scheme://` still has its query
+/// masked; only the userinfo step is skipped, since there is no authority to
+/// find one in.
+///
+/// Masking is **best effort**, not a guarantee: query values are matched
+/// against a short list of stems (`key`, `token`, `sign`, …), so a service that names its signature
+/// parameter something short and unguessable (`?s=…`) will not be caught. Treat
+/// it as a defence against the common shapes, not a licence to log URLs freely.
+pub fn redact_url(url: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+
+    // Userinfo lives between "scheme://" and the next '@' *before* any '/'.
+    let masked_base = match base.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            let (authority, path) = rest.split_at(authority_end);
+            match authority.rsplit_once('@') {
+                Some((userinfo, host)) => {
+                    let user = userinfo.split_once(':').map_or(userinfo, |(u, _)| u);
+                    format!("{scheme}://{user}:{REDACTED}@{host}{path}")
+                }
+                None => base.to_owned(),
+            }
+        }
+        None => base.to_owned(),
+    };
+
+    let Some(query) = query else {
+        return masked_base;
+    };
+
+    let masked_query = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if is_secret_key(k) => format!("{k}={REDACTED}"),
+            _ => pair.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+
+    format!("{masked_base}?{masked_query}")
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SECRET_QUERY_KEYS.iter().any(|stem| key.contains(stem))
+}
+
 #[cfg(test)]
 mod sym_tests {
     use super::*;
@@ -717,5 +783,18 @@ mod sym_tests {
         assert_eq!(Sym::new("AAPL").to_string(), "AAPL");
         assert_eq!(Sym::new("AAPL").as_str(), "AAPL");
         assert_eq!(Sym::default().to_string(), "");
+    }
+
+    /// The details are pinned where it is used most, in `ws`. This is that it is
+    /// for any endpoint, a URL or not.
+    #[test]
+    fn redact_url_masks_a_url_and_leaves_anything_else_alone() {
+        assert_eq!(
+            redact_url("tcp://me:hunter2@feed.example:9000?token=abc&v=2"),
+            "tcp://me:***@feed.example:9000?token=***&v=2"
+        );
+        for plain in ["feed.example:9000", "/dev/ttyUSB0", ""] {
+            assert_eq!(redact_url(plain), plain);
+        }
     }
 }

@@ -6,10 +6,7 @@ use anyhow::Result;
 use wingfoil::prelude::*;
 use wingfoil::{RunFor, RunMode};
 
-use super::error::ReplayError;
-use super::manifest::Manifest;
-use super::recorder::Recorder;
-use super::replay::{Opened, Replay};
+use super::{Opened, Recorder, Replay, ReplayError, TRANSPORT, WsRecordOps, WsReplayOps, manifest};
 use crate::adapters::ws::{
     WsConfig, WsDirection, WsMessage, WsRedaction, WsTappedConnection, ws_connect_tapped,
 };
@@ -68,9 +65,11 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// As [`Replay::open`].
+    /// As [`Replay::open`], and if something other than a WebSocket was recorded.
     pub fn replay(dir: impl Into<PathBuf>) -> Result<Self, ReplayError> {
-        Replay::new(dir).open().map(Self::Replay)
+        let opened = Replay::new(dir).open()?;
+        opened.accepts_transport(TRANSPORT)?;
+        Ok(Self::Replay(opened))
     }
 
     /// The connection, live or recorded.
@@ -87,7 +86,7 @@ impl Session {
     /// # Errors
     ///
     /// Recording: as [`ws_connect_tapped`] and [`Recorder::describing`].
-    /// Replaying cannot fail here.
+    /// Replaying: if something other than a WebSocket was recorded.
     pub fn connect(
         &self,
         g: &GraphBuilder,
@@ -97,12 +96,23 @@ impl Session {
         match self {
             Self::Record(recorder) => {
                 let config = config.into();
-                if !recorder.is_described() {
-                    recorder.describe(Manifest::new(&config.url))?;
+                match recorder.manifest() {
+                    None => {
+                        recorder.clone().describing(manifest(&config.url))?;
+                    }
+                    Some(manifest) => anyhow::ensure!(
+                        manifest.transport == TRANSPORT,
+                        "the recorder is described as recording `{}`, and this records a \
+                         WebSocket: describe it with `ws::record::manifest`",
+                        manifest.transport
+                    ),
                 }
                 ws_connect_tapped(g, RunMode::RealTime, config, recorder.tap().redact(redact))
             }
-            Self::Replay(opened) => Ok(opened.replay(g)),
+            Self::Replay(opened) => {
+                opened.accepts_transport(TRANSPORT)?;
+                Ok(opened.replay(g))
+            }
         }
     }
 

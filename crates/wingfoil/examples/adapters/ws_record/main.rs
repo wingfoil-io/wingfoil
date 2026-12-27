@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
-use wingfoil::adapters::ws::record::{Manifest, Recorder, Replay, Session};
+use wingfoil::adapters::ws::record::{Recorder, Replay, Session, manifest};
 use wingfoil::adapters::ws::{
     WsBackoff, WsConfig, WsMessage, WsRedaction, WsStatus, WsTappedConnection, WsTappedSinkOps,
 };
@@ -36,7 +36,7 @@ fn main() -> anyhow::Result<()> {
 
     println!("== live, recording");
     let recorder = Recorder::new(&dir.0)?.describing(
-        Manifest::new(format!("ws://127.0.0.1:{port}"))
+        manifest(format!("ws://127.0.0.1:{port}"))
             .with_ext(serde_json::json!({ "feed": "prices" })),
     )?;
     let live = run(&Session::from(recorder), port)?;

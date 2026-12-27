@@ -34,7 +34,7 @@ a recording:
 
 ```rust
 let live = run(&Session::from(recorder), port)?;
-let replayed = run(&Session::from(Replay::new(&dir.0).open()?), port)?;
+let replayed = run(&Session::from(opened), port)?;
 ```
 
 and `run` is the same code both times:
@@ -84,5 +84,6 @@ line checks, engine times included.
 - Timers are not recorded. A `ticker` in the graph keeps its own time in a replay,
   so what it triggers can land between different frames than it did live.
 
-The [`record`](../../../src/adapters/ws/record/mod.rs) module docs have the
-details, the on-disk format included.
+The [`ws::record`](../../../src/adapters/ws/record/mod.rs) module docs have the
+details. The recorder and the file format underneath know nothing about
+WebSockets: see [`adapters::record`](../../../src/adapters/record/mod.rs).

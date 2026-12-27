@@ -9,7 +9,7 @@
 //! # Segments
 //!
 //! One file per UTC hour of *engine* time, named for the hour it opens
-//! (`20260101T12.wsrec.zst`). The hour a frame belongs to therefore does not
+//! (`20260101T12.wfrec.zst`). The hour a frame belongs to therefore does not
 //! depend on when the process happened to start, and a directory can be ordered
 //! without opening anything: [`Recording::segment_files`] parses each name into
 //! `(hour, sequence)` and sorts on that. A name it cannot parse is not a segment
@@ -18,7 +18,7 @@
 //! A recorder restarted inside an hour it already has a file for cannot append:
 //! that file may be a torn zstd stream, and anything concatenated behind a tear
 //! would never be reached. It opens the next sequence in the hour instead
-//! (`20260101T12.001.wsrec.zst`). That name sorts *before* the plain one
+//! (`20260101T12.001.wfrec.zst`). That name sorts *before* the plain one
 //! lexically and after it in time, which is why ordering is by parsed name.
 //!
 //! # The hole rule
@@ -63,11 +63,10 @@ use wingfoil::NanoTime;
 
 use super::codec::{FrameReader, FrameWriter};
 use super::error::ReplayError;
-use super::frame::Record;
-use crate::adapters::ws::WsStatus;
+use super::frame::{Record, SessionEvent};
 
 /// The extension every segment carries.
-pub const SEGMENT_EXTENSION: &str = "wsrec.zst";
+pub const SEGMENT_EXTENSION: &str = "wfrec.zst";
 
 /// Nanoseconds in an hour: the segment boundary.
 const NANOS_PER_HOUR: u64 = 3_600 * 1_000_000_000;
@@ -226,7 +225,7 @@ impl Recording {
                 Some((hour, seq)) if path.is_file() => {
                     segments.push(SegmentFile { hour, seq, path });
                 }
-                _ => log::debug!("ws recording: {} is not a segment", path.display()),
+                _ => log::debug!("recording: {} is not a segment", path.display()),
             }
         }
         segments.sort();
@@ -341,7 +340,7 @@ impl Planned {
         match &self.ends {
             Ends::TheRecording => {
                 log::warn!(
-                    "ws replay: {path} ends after {sent} record(s), treating it as the end of \
+                    "replay: {path} ends after {sent} record(s), treating it as the end of \
                      the recording: {err}"
                 );
                 Ok(After::EndOfRecording)
@@ -351,7 +350,7 @@ impl Planned {
                 let to = first_record(resumes)
                     .map_or_else(|| "its end".to_string(), |at| at.to_string());
                 log::warn!(
-                    "ws replay: {path} ends after {sent} record(s) and {} takes over: the \
+                    "replay: {path} ends after {sent} record(s) and {} takes over: the \
                      recorder restarted, so nothing was recorded from {from} to {to}: {err}",
                     resumes.display()
                 );
@@ -449,7 +448,7 @@ fn scan(path: &Path, mut visit: impl FnMut(&Record) -> bool) {
         } else {
             "does not decode"
         };
-        log::warn!("ws replay: {} {how}: {err}", path.display());
+        log::warn!("replay: {} {how}: {err}", path.display());
     }
 }
 
@@ -463,7 +462,7 @@ pub(super) fn first_record(path: &Path) -> Option<NanoTime> {
     first
 }
 
-/// The last [`WsStatus::Connected`] a segment records at or before `at`: where
+/// The last [`SessionEvent::Connected`] a segment records at or before `at`: where
 /// the session holding `at` opened.
 pub(super) fn last_session_start(path: &Path, at: NanoTime) -> Option<NanoTime> {
     let mut last = None;
@@ -471,7 +470,7 @@ pub(super) fn last_session_start(path: &Path, at: NanoTime) -> Option<NanoTime> 
         if record.time() > at {
             return false;
         }
-        if record.status() == Some(WsStatus::Connected) {
+        if record.session() == Some(SessionEvent::Connected) {
             last = Some(record.time());
         }
         true
@@ -497,9 +496,9 @@ mod tests {
     use std::time::Duration;
 
     use super::super::codec::{DEFAULT_LEVEL, MAGIC, VERSION};
+    use super::super::frame::Direction;
     use super::super::testing::TempDir;
     use super::*;
-    use crate::adapters::ws::WsDirection;
 
     /// 2026-01-01T12:00:00Z, so the names in these tests are readable.
     const T0: u64 = 1_767_268_800 * 1_000_000_000;
@@ -511,8 +510,8 @@ mod tests {
     #[test]
     fn segments_are_named_for_the_utc_hour_they_open() {
         let at = NanoTime::new(T0);
-        assert_eq!(segment_name(hour_of(at), 0), "20260101T12.wsrec.zst");
-        assert_eq!(segment_name(hour_of(at), 1), "20260101T12.001.wsrec.zst");
+        assert_eq!(segment_name(hour_of(at), 0), "20260101T12.wfrec.zst");
+        assert_eq!(segment_name(hour_of(at), 1), "20260101T12.001.wfrec.zst");
         // Any instant inside the hour lands in the same segment.
         let later = at + Duration::from_secs(3_599);
         assert_eq!(hour_of(later), hour_of(at));
@@ -534,20 +533,20 @@ mod tests {
         for name in [
             "README",
             "manifest.json",
-            "notes.wsrec.zst",
-            "20260101.wsrec.zst",
-            "20260101T12.wsrec.zst.tmp",
-            "20260101T12.1.wsrec.zst",
-            "20260101T12.abc.wsrec.zst",
-            "20260101T99.wsrec.zst",
-            "20261301T12.wsrec.zst",
+            "notes.wfrec.zst",
+            "20260101.wfrec.zst",
+            "20260101T12.wfrec.zst.tmp",
+            "20260101T12.1.wfrec.zst",
+            "20260101T12.abc.wfrec.zst",
+            "20260101T99.wfrec.zst",
+            "20261301T12.wfrec.zst",
             // Sequence 0 is spelled by the plain name and nowhere else.
-            "20260101T12.000.wsrec.zst",
-            "20260101T12.1000.wsrec.zst",
+            "20260101T12.000.wfrec.zst",
+            "20260101T12.1000.wfrec.zst",
             // A leading sign, which no formatter here writes.
-            "20260101T12.+12.wsrec.zst",
-            "20260101T+2.wsrec.zst",
-            "+0260101T12.wsrec.zst",
+            "20260101T12.+12.wfrec.zst",
+            "20260101T+2.wfrec.zst",
+            "+0260101T12.wfrec.zst",
         ] {
             assert_eq!(parse_segment_name(name), None, "{name}");
         }
@@ -586,8 +585,9 @@ mod tests {
             writer
                 .write_frame(
                     hour_start(hour) + Duration::from_nanos(i),
-                    WsDirection::Inbound,
-                    &format!(r#"{{"seq":{i},"px":"{i}.5","size":"{}.25"}}"#, i * 7).into(),
+                    Direction::Inbound,
+                    0,
+                    format!(r#"{{"seq":{i},"px":"{i}.5","size":"{}.25"}}"#, i * 7).as_bytes(),
                 )
                 .expect("write");
         }
@@ -761,7 +761,7 @@ mod tests {
         let mut raw = MAGIC.to_vec();
         raw.extend_from_slice(&VERSION.to_le_bytes());
         raw.extend_from_slice(&T0.to_le_bytes());
-        raw.push(0);
+        raw.extend_from_slice(&[0, 0]);
         raw.extend_from_slice(&2u32.to_le_bytes());
         raw.extend_from_slice(b"{}");
         let path = dir.path().join(segment_name(hour12(), 0));
@@ -772,6 +772,6 @@ mod tests {
             .and_then(|mut reader| reader.read())
             .expect("reads")
             .expect("one record");
-        assert_eq!(record.frame().expect("a frame").message, "{}".into());
+        assert_eq!(record.frame().expect("a frame").payload, b"{}");
     }
 }

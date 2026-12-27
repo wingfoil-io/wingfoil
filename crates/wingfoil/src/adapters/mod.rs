@@ -128,8 +128,11 @@
 //!   the whole session ([`ws_connect_tapped`](ws::ws_connect_tapped)), behind the
 //!   `ws` feature (`wss://` needs `ws-tls`). It is the transport half that
 //!   [`market`]-normalising venue adapters build on; realtime-only. Its `record`
-//!   submodule (`ws-record`) writes a tapped session to disk and replays it
-//!   historically.
+//!   submodule (`ws-record`) records and replays a session through [`record`].
+//! - [`record`] — a live connection's traffic written to disk and replayed
+//!   historically, at the same engine times: [`Recorder`](record::Recorder),
+//!   [`Replay`](record::Replay) and a versioned file format, behind the `record`
+//!   feature. Transport-neutral; a transport's own module binds it (`ws` does).
 
 #[cfg(any(feature = "aeron", feature = "aeron-rs"))]
 pub mod aeron;
@@ -168,6 +171,8 @@ pub mod parquet;
 pub mod postgres;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
+#[cfg(feature = "record")]
+pub mod record;
 #[cfg(feature = "redis")]
 pub mod redis;
 #[cfg(feature = "statistics")]

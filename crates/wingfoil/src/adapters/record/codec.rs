@@ -6,7 +6,7 @@
 //! # The stream
 //!
 //! ```text
-//!   [u8; 8]  magic, "WFWSREC\0"
+//!   [u8; 8]  magic, "WFRECORD"
 //!   u16 le   format version
 //!   ...      records, back to back
 //! ```
@@ -16,23 +16,27 @@
 //! ```text
 //!   u64 le   engine time, nanoseconds since the unix epoch
 //!   u8       record kind
+//!   u8       tag
 //!   u32 le   payload length in bytes
 //!   [u8]     payload
 //! ```
 //!
-//! | Kind | Record | Payload |
-//! |---|---|---|
-//! | 0 | inbound text frame | the text, UTF-8 |
-//! | 1 | outbound text frame | the text, UTF-8 |
-//! | 2 | `Connected` | empty |
-//! | 3 | `Reconnecting` | the attempt, in decimal |
-//! | 4 | inbound binary frame | the bytes |
-//! | 5 | outbound binary frame | the bytes |
-//! | 6 | `Failed` | empty |
-//! | 7 | `Disconnected` | empty |
+//! | Kind | Record | Tag | Payload |
+//! |---|---|---|---|
+//! | 0 | inbound frame | the transport's | the bytes |
+//! | 1 | outbound frame | the transport's | the bytes |
+//! | 2 | `Connected` | 0 | empty |
+//! | 3 | `Reconnecting` | 0 | the attempt, in decimal |
+//! | 4 | `Disconnected` | 0 | empty |
+//! | 5 | `Failed` | 0 | empty |
 //!
-//! Length-prefixed rather than line-delimited, so a payload holding a newline
-//! is still one frame.
+//! The kind is this format's. The tag belongs to the transport that wrote the
+//! recording, which the [manifest](super::Manifest::transport) names: see
+//! [`Frame::tag`]. That split is what lets another transport use the format as it
+//! is.
+//!
+//! Length-prefixed rather than line-delimited, so a payload can hold any
+//! byte at all.
 //!
 //! # A long-lived archive
 //!
@@ -64,12 +68,11 @@ use std::io::{ErrorKind, Read, Write};
 use wingfoil::NanoTime;
 
 use super::error::ReplayError;
-use super::frame::{Frame, Record};
-use crate::adapters::ws::{WsDirection, WsMessage, WsStatus};
+use super::frame::{Direction, Frame, Record, SessionEvent};
 
 /// Marks the stream as ours, so a stray `.zst` is refused rather than decoded
 /// into nonsense.
-pub const MAGIC: &[u8; 8] = b"WFWSREC\0";
+pub const MAGIC: &[u8; 8] = b"WFRECORD";
 
 /// The oldest format version this build reads.
 pub const FIRST_VERSION: u16 = 1;
@@ -84,70 +87,60 @@ pub const SUPPORTED_VERSIONS: std::ops::RangeInclusive<u16> = FIRST_VERSION..=VE
 // The on-disk kind bytes. Constants rather than enum discriminants, so that
 // reordering an enum cannot renumber the archive;
 // `the_kind_bytes_are_pinned` holds them still.
-const KIND_INBOUND_TEXT: u8 = 0;
-const KIND_OUTBOUND_TEXT: u8 = 1;
+const KIND_INBOUND: u8 = 0;
+const KIND_OUTBOUND: u8 = 1;
 const KIND_CONNECTED: u8 = 2;
 const KIND_RECONNECTING: u8 = 3;
-const KIND_INBOUND_BINARY: u8 = 4;
-const KIND_OUTBOUND_BINARY: u8 = 5;
-const KIND_FAILED: u8 = 6;
-const KIND_DISCONNECTED: u8 = 7;
+const KIND_DISCONNECTED: u8 = 4;
+const KIND_FAILED: u8 = 5;
 
-const fn frame_kind(direction: WsDirection, message: &WsMessage) -> u8 {
-    match (direction, message) {
-        (WsDirection::Inbound, WsMessage::Text(_)) => KIND_INBOUND_TEXT,
-        (WsDirection::Outbound, WsMessage::Text(_)) => KIND_OUTBOUND_TEXT,
-        (WsDirection::Inbound, WsMessage::Binary(_)) => KIND_INBOUND_BINARY,
-        (WsDirection::Outbound, WsMessage::Binary(_)) => KIND_OUTBOUND_BINARY,
+const fn frame_kind(direction: Direction) -> u8 {
+    match direction {
+        Direction::Inbound => KIND_INBOUND,
+        Direction::Outbound => KIND_OUTBOUND,
     }
 }
 
-const fn status_kind(status: WsStatus) -> u8 {
-    match status {
-        WsStatus::Disconnected => KIND_DISCONNECTED,
-        WsStatus::Connected => KIND_CONNECTED,
-        WsStatus::Reconnecting { .. } => KIND_RECONNECTING,
-        WsStatus::Failed => KIND_FAILED,
+const fn session_kind(event: SessionEvent) -> u8 {
+    match event {
+        SessionEvent::Connected => KIND_CONNECTED,
+        SessionEvent::Reconnecting { .. } => KIND_RECONNECTING,
+        SessionEvent::Disconnected => KIND_DISCONNECTED,
+        SessionEvent::Failed => KIND_FAILED,
     }
 }
 
-/// Turn a kind byte and its payload back into a record.
-fn decode(time: NanoTime, kind: u8, payload: Vec<u8>) -> Result<Record, ReplayError> {
-    let text = |payload| {
-        String::from_utf8(payload)
-            .map(WsMessage::Text)
-            .map_err(|source| ReplayError::NotUtf8 { source })
-    };
-    let frame = |direction, message| {
+/// Turn a kind byte, a tag and a payload back into a record.
+fn decode(time: NanoTime, kind: u8, tag: u8, payload: Vec<u8>) -> Result<Record, ReplayError> {
+    let frame = |direction, payload| {
         Record::Frame(Frame {
             time,
             direction,
-            message,
+            tag,
+            payload,
         })
     };
-    let status = |status| Record::Status { time, status };
+    let session = |event| Record::Session { time, event };
     Ok(match kind {
-        KIND_INBOUND_TEXT => frame(WsDirection::Inbound, text(payload)?),
-        KIND_OUTBOUND_TEXT => frame(WsDirection::Outbound, text(payload)?),
-        KIND_INBOUND_BINARY => frame(WsDirection::Inbound, WsMessage::Binary(payload)),
-        KIND_OUTBOUND_BINARY => frame(WsDirection::Outbound, WsMessage::Binary(payload)),
-        KIND_CONNECTED => status(WsStatus::Connected),
-        // The transition is the fact that matters and the count is for a log
-        // line, so a count that does not parse is not worth failing over.
-        KIND_RECONNECTING => status(WsStatus::Reconnecting {
+        KIND_INBOUND => frame(Direction::Inbound, payload),
+        KIND_OUTBOUND => frame(Direction::Outbound, payload),
+        KIND_CONNECTED => session(SessionEvent::Connected),
+        // The drop is the fact that matters and the count is for a log line, so
+        // a count that does not parse is not worth failing over.
+        KIND_RECONNECTING => session(SessionEvent::Reconnecting {
             attempt: std::str::from_utf8(&payload)
                 .ok()
                 .and_then(|text| text.parse().ok())
                 .unwrap_or(1),
         }),
-        KIND_FAILED => status(WsStatus::Failed),
-        KIND_DISCONNECTED => status(WsStatus::Disconnected),
+        KIND_DISCONNECTED => session(SessionEvent::Disconnected),
+        KIND_FAILED => session(SessionEvent::Failed),
         byte => return Err(ReplayError::UnknownRecordKind { byte }),
     })
 }
 
-/// The largest payload a record may carry: 64 MiB, the most the `ws` transport
-/// accepts in one message, so whatever it delivers can be recorded.
+/// The largest payload a record may carry: 64 MiB, comfortably more than message
+/// transports accept in one message.
 ///
 /// A bound because a length read from a damaged file would otherwise allocate
 /// whatever it says.
@@ -234,26 +227,39 @@ impl<W: Write> FrameWriter<W> {
     pub fn write_frame(
         &mut self,
         time: NanoTime,
-        direction: WsDirection,
-        message: &WsMessage,
+        direction: Direction,
+        tag: u8,
+        payload: &[u8],
     ) -> Result<(), ReplayError> {
-        self.write(time, frame_kind(direction, message), message.as_bytes())
+        self.write(time, frame_kind(direction), tag, payload)
     }
 
-    /// Append one connection transition.
+    /// Append one session event.
     ///
     /// # Errors
     ///
     /// If the write fails.
-    pub fn write_status(&mut self, time: NanoTime, status: WsStatus) -> Result<(), ReplayError> {
-        let payload = match status {
-            WsStatus::Reconnecting { attempt } => attempt.to_string(),
-            WsStatus::Disconnected | WsStatus::Connected | WsStatus::Failed => String::new(),
+    pub fn write_session(
+        &mut self,
+        time: NanoTime,
+        event: SessionEvent,
+    ) -> Result<(), ReplayError> {
+        let payload = match event {
+            SessionEvent::Reconnecting { attempt } => attempt.to_string(),
+            SessionEvent::Disconnected | SessionEvent::Connected | SessionEvent::Failed => {
+                String::new()
+            }
         };
-        self.write(time, status_kind(status), payload.as_bytes())
+        self.write(time, session_kind(event), 0, payload.as_bytes())
     }
 
-    fn write(&mut self, time: NanoTime, kind: u8, payload: &[u8]) -> Result<(), ReplayError> {
+    fn write(
+        &mut self,
+        time: NanoTime,
+        kind: u8,
+        tag: u8,
+        payload: &[u8],
+    ) -> Result<(), ReplayError> {
         let len = u32::try_from(payload.len())
             .ok()
             .filter(|len| *len <= MAX_PAYLOAD)
@@ -264,7 +270,8 @@ impl<W: Write> FrameWriter<W> {
         let mut head = [0u8; RECORD_HEADER];
         head[0..8].copy_from_slice(&u64::from(time).to_le_bytes());
         head[8] = kind;
-        head[9..13].copy_from_slice(&len.to_le_bytes());
+        head[9] = tag;
+        head[10..14].copy_from_slice(&len.to_le_bytes());
         self.inner
             .write_all(&head)
             .and_then(|()| self.inner.write_all(payload))
@@ -285,7 +292,7 @@ impl<W: Write> FrameWriter<W> {
 }
 
 const STREAM_HEADER: usize = 10;
-const RECORD_HEADER: usize = 13;
+const RECORD_HEADER: usize = 14;
 
 /// How far a fill got, and why it stopped.
 enum Fill {
@@ -369,11 +376,11 @@ impl<R: Read> FrameReader<R> {
                 });
             }
         }
-        let [t0, t1, t2, t3, t4, t5, t6, t7, kind, l0, l1, l2, l3] = head;
+        let [t0, t1, t2, t3, t4, t5, t6, t7, kind, tag, l0, l1, l2, l3] = head;
         let time = NanoTime::new(u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]));
         // Checked before the payload, so an unknown kind is named rather than
         // allocated for.
-        if kind > KIND_DISCONNECTED {
+        if kind > KIND_FAILED {
             return Err(ReplayError::UnknownRecordKind { byte: kind });
         }
         let len = u32::from_le_bytes([l0, l1, l2, l3]);
@@ -389,7 +396,7 @@ impl<R: Read> FrameReader<R> {
                 at: format!("{read} bytes into a {len}-byte payload"),
             });
         }
-        decode(time, kind, payload).map(Some)
+        decode(time, kind, tag, payload).map(Some)
     }
 }
 
@@ -417,16 +424,21 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<Fill, ReplayErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use WsDirection::{Inbound, Outbound};
+    use Direction::{Inbound, Outbound};
 
-    fn frame(nanos: u64, direction: WsDirection, message: impl Into<WsMessage>) -> Record {
-        Record::Frame(Frame::new(NanoTime::new(nanos), direction, message))
+    fn frame(nanos: u64, direction: Direction, tag: u8, payload: impl AsRef<[u8]>) -> Record {
+        Record::Frame(Frame {
+            time: NanoTime::new(nanos),
+            direction,
+            tag,
+            payload: payload.as_ref().to_vec(),
+        })
     }
 
-    fn status(nanos: u64, status: WsStatus) -> Record {
-        Record::Status {
+    fn session(nanos: u64, event: SessionEvent) -> Record {
+        Record::Session {
             time: NanoTime::new(nanos),
-            status,
+            event,
         }
     }
 
@@ -434,8 +446,8 @@ mod tests {
         let mut writer = FrameWriter::new(Vec::new()).expect("header");
         for record in records {
             match record {
-                Record::Frame(f) => writer.write_frame(f.time, f.direction, &f.message),
-                Record::Status { time, status } => writer.write_status(*time, *status),
+                Record::Frame(f) => writer.write_frame(f.time, f.direction, f.tag, &f.payload),
+                Record::Session { time, event } => writer.write_session(*time, *event),
             }
             .expect("write");
         }
@@ -452,18 +464,17 @@ mod tests {
     #[test]
     fn records_come_back_exactly_as_they_went_in() {
         let records = vec![
-            status(1, WsStatus::Connected),
-            frame(2, Inbound, r#"{"seq":1,"px":"101.5"}"#),
-            frame(2, Outbound, r#"{"op":"subscribe"}"#),
-            frame(3, Inbound, "{\n  \"a\": 1\n}"),
-            frame(4, Inbound, r#"{"note":"é ✓"}"#),
-            frame(5, Inbound, vec![0u8, 0xff, 0x0a]),
-            frame(6, Outbound, vec![1u8, 2]),
-            status(7, WsStatus::Reconnecting { attempt: 1 }),
-            status(8, WsStatus::Reconnecting { attempt: 97 }),
-            status(9, WsStatus::Failed),
-            status(10, WsStatus::Disconnected),
-            frame(u64::MAX, Inbound, ""),
+            session(1, SessionEvent::Connected),
+            frame(2, Inbound, 0, r#"{"seq":1,"px":"101.5"}"#),
+            frame(2, Outbound, 0, r#"{"op":"subscribe"}"#),
+            frame(3, Inbound, 0, "{\n  \"a\": 1\n}"),
+            frame(5, Inbound, 1, [0u8, 0xff, 0x0a]),
+            frame(6, Outbound, u8::MAX, [1u8, 2]),
+            session(7, SessionEvent::Reconnecting { attempt: 1 }),
+            session(8, SessionEvent::Reconnecting { attempt: 97 }),
+            session(9, SessionEvent::Failed),
+            session(10, SessionEvent::Disconnected),
+            frame(u64::MAX, Inbound, 0, ""),
         ];
         assert_eq!(round_trip(&records), records);
         assert_eq!(round_trip(&[]), []);
@@ -500,21 +511,24 @@ mod tests {
     /// back in five years, whatever the enums have done since.
     #[test]
     fn the_kind_bytes_are_pinned() {
-        let text = WsMessage::from("ab");
-        let binary = WsMessage::from(b"ab".to_vec());
-        for (kind, payload, record) in [
-            (0u8, "ab", frame(7, Inbound, text.clone())),
-            (1, "ab", frame(7, Outbound, text)),
-            (2, "", status(7, WsStatus::Connected)),
-            (3, "12", status(7, WsStatus::Reconnecting { attempt: 12 })),
-            (4, "ab", frame(7, Inbound, binary.clone())),
-            (5, "ab", frame(7, Outbound, binary)),
-            (6, "", status(7, WsStatus::Failed)),
-            (7, "", status(7, WsStatus::Disconnected)),
+        for (kind, tag, payload, record) in [
+            (0u8, 0u8, "ab", frame(7, Inbound, 0, "ab")),
+            (0, 9, "ab", frame(7, Inbound, 9, "ab")),
+            (1, 1, "ab", frame(7, Outbound, 1, "ab")),
+            (2, 0, "", session(7, SessionEvent::Connected)),
+            (
+                3,
+                0,
+                "12",
+                session(7, SessionEvent::Reconnecting { attempt: 12 }),
+            ),
+            (4, 0, "", session(7, SessionEvent::Disconnected)),
+            (5, 0, "", session(7, SessionEvent::Failed)),
         ] {
-            let mut raw = b"WFWSREC\0\x01\x00".to_vec();
+            let mut raw = b"WFRECORD\x01\x00".to_vec();
             raw.extend_from_slice(&7u64.to_le_bytes());
             raw.push(kind);
+            raw.push(tag);
             raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             raw.extend_from_slice(payload.as_bytes());
             assert_eq!(encode(std::slice::from_ref(&record)), raw, "kind {kind}");
@@ -531,6 +545,7 @@ mod tests {
         raw.extend_from_slice(&VERSION.to_le_bytes());
         raw.extend_from_slice(&1u64.to_le_bytes());
         raw.push(kind);
+        raw.push(0);
         raw.extend_from_slice(&len.to_le_bytes());
         FrameReader::new(raw.as_slice())
             .and_then(|mut reader| reader.read())
@@ -540,18 +555,18 @@ mod tests {
     #[test]
     fn an_unknown_kind_or_an_absurd_length_is_refused() {
         assert!(matches!(
-            read_header(8, 2),
-            ReplayError::UnknownRecordKind { byte: 8 }
+            read_header(6, 2),
+            ReplayError::UnknownRecordKind { byte: 6 }
         ));
         assert!(matches!(
-            read_header(KIND_INBOUND_TEXT, MAX_PAYLOAD + 1),
+            read_header(KIND_INBOUND, MAX_PAYLOAD + 1),
             ReplayError::PayloadTooLong { .. }
         ));
     }
 
     #[test]
     fn a_torn_record_says_where_it_was_torn() {
-        let bytes = encode(&[frame(1, Inbound, "a-long-enough-payload")]);
+        let bytes = encode(&[frame(1, Inbound, 0, "a-long-enough-payload")]);
         for (cut, expected) in [(30, "record header"), (5, "payload")] {
             let torn = &bytes[..bytes.len() - cut];
             let err = FrameReader::new(torn)
@@ -568,10 +583,10 @@ mod tests {
     #[test]
     fn a_stream_cut_at_every_byte_is_a_clean_end_or_a_tear_never_damage() {
         let whole = encode(&[
-            frame(1, Inbound, "{}"),
-            frame(2, Inbound, "a-long-enough-payload"),
-            frame(3, Inbound, r#"{"x":1}"#),
-            status(4, WsStatus::Connected),
+            frame(1, Inbound, 0, "{}"),
+            frame(2, Inbound, 0, "a-long-enough-payload"),
+            frame(3, Inbound, 0, r#"{"x":1}"#),
+            session(4, SessionEvent::Connected),
         ]);
         for cut in 0..whole.len() {
             let mut reader = match FrameReader::new(&whole[..cut]) {
