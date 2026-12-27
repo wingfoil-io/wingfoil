@@ -49,6 +49,7 @@ Start here. These six run with nothing installed.
 | [`fix`](fix/) | `fix` | `--example fix_adapter` | FIX 4.4 loopback — acceptor and initiator in one process, no external engine. |
 | [`web`](web/) | `web` | `--example web_adapter` | WebSocket **server**: stream prices to a browser, receive UI events back. |
 | [`ws`](ws/) | `ws` | `--example ws_adapter` | WebSocket **client**: survives a venue hanging up, re-subscribing on every reconnect. |
+| [`ws_capture`](ws_capture/) | `ws,arrow` | `--example ws_capture` | Capture a live session with the `arrow` sink and backtest the same graph on it. |
 
 ## Market data and execution
 

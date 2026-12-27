@@ -124,9 +124,8 @@
 //!   exponential backoff, ping/idle liveness, an on-graph
 //!   [`WsStatus`](ws::WsStatus) stream ([`ws_connect`](ws::ws_connect)) and an
 //!   outbound [`WsSender`](ws::WsSender)
-//!   ([`WsSinkOps::ws_send`](ws::WsSinkOps::ws_send)), plus a recording tap over
-//!   the whole session ([`ws_connect_tapped`](ws::ws_connect_tapped)), behind the
-//!   `ws` feature (`wss://` needs `ws-tls`). It is the transport half that
+//!   ([`WsSinkOps::ws_send`](ws::WsSinkOps::ws_send)), behind the `ws` feature
+//!   (`wss://` needs `ws-tls`). It is the transport half that
 //!   [`market`]-normalising venue adapters build on; realtime-only.
 
 #[cfg(any(feature = "aeron", feature = "aeron-rs"))]

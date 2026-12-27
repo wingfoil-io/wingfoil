@@ -143,6 +143,18 @@ the port fixed). Only a *finite, timestamped* source (`replay_results` over
 file/query rows) runs historically. State this in the module docs, and read the
 run mode from the `RunParams` the factory already takes.
 
+**A live-only adapter is backtested by capture, and needs no recorder of its
+own.** A live source is a stream; the `arrow` sink writes any stream of serde
+structs to disk a tick at a time (crash-tolerant, optionally partitioned by
+hour), and `arrow_read` replays the file at the engine times it was written.
+So the backtest is the same graph with `arrow_read` in place of the live
+factory. What the adapter owes that pattern is **one stream to capture**: if it
+hands out several outputs from one connection (frames and a status stream),
+also expose the multiplexed stream they are split from, as `ws_items` does. Two
+outputs captured to two files replay through two readers, and a frame and a
+transition that arrived in one cycle lose their order. The
+`ws_capture` example is the worked case.
+
 ### A run-mode-dependent policy is resolved at graph `start`, not at construction
 
 Some adapters need to behave differently under `RunMode::RealTime` and
@@ -860,24 +872,6 @@ In wingfoil this rides the existing vocabulary — the status stream is just ano
 `channel`/`poll` source the producer also feeds — so no engine change is
 needed. Port the legacy behaviour (transition-only, post-success recording)
 exactly; it's the parity oracle.
-
-### An observer of the whole session (a recording tap)
-
-A live-only adapter can still be backtested if its traffic can be recorded.
-`ws_connect_tapped` / `WsTap` is the reference for offering that:
-
-- **Run it in a node, not on the I/O task**, so it stamps `Ctx::time()` (the
-  clock a replay uses) and its `Err` aborts the run.
-- **Hang it off the multiplexed `Item` stream**, before the data/status split.
-  The split loses their relative order, and a level-triggered status stream
-  drops intermediate transitions.
-- **Leave no send that goes around it.** An any-thread `Sender` has no engine
-  time, so the tapped factory returns a different sender type (`!Send`, takes a
-  `&Ctx`) instead of the plain one plus a warning.
-- **Make redaction a wrapper that owns the observer**, not a flag it is supposed
-  to check, and never quote a payload in the tap's own error context.
-- **Test order and times on a scripted historical session** (`g.replay` of
-  `Item`s into the tap node); use the live socket only for what needs one.
 
 ## 9. Pure-compute adapters (custom `Op`s)
 

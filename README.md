@@ -34,7 +34,7 @@ sources and sinks in a line.
 > [release notes](docs/release-notes/9.0.0.md) and the
 > [migration guide](docs/migration.md).
 
-There are 59 runnable example targets (54 directories) under
+There are 60 runnable example targets (55 directories) under
 [`crates/wingfoil/examples/`](crates/wingfoil/examples/).
 
 

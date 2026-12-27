@@ -6,6 +6,9 @@
 //! | `ws_sub(graph, url, …)` | [`ws_sub`](wingfoil::adapters::ws::ws_sub) | live frame source |
 //! | `WsConnection(graph, url, …)` | [`ws_connect`](wingfoil::adapters::ws::ws_connect) | handle: `.messages`, `.status`, `.send()`, `.send_stream()` |
 //!
+//! [`ws_items`](wingfoil::adapters::ws::ws_items), the multiplexed stream the
+//! two are split from, is not bound (deviation register D31).
+//!
 //! Not to be confused with `WebServer` (the [`web`](super::web) binding), which
 //! is the WebSocket *server* a browser connects to. This one dials out to
 //! someone else's venue.
@@ -49,7 +52,7 @@
 //! # Deviations
 //!
 //! There is no legacy `py_ws.rs` — the Rust adapter is wingfoil-only, so this
-//! binding has no parity oracle. Three departures from the conventions the other
+//! binding has no parity oracle. Two departures from the conventions the other
 //! bindings set are deliberate:
 //!
 //! 1. **Status is a `dict`, not a string.** `aeron`'s `AeronStatus` erases to a
@@ -63,8 +66,6 @@
 //!    handle-receiver form. `ws_sub` — the common, frames-only case — *is*
 //!    macro-generated, following the `fix` precedent that a binding may mix the
 //!    two rather than hand-write the whole module.
-//! 3. **`ws_connect_tapped` is not bound** (register D31): its tap and redaction
-//!    hook would be Python callables run per frame on the graph thread.
 //!
 //! The run mode is an argument (`realtime`), as everywhere else: the Rust
 //! factories reject a historical run at wiring, and a Python `Graph` does not

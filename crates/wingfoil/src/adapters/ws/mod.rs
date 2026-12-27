@@ -20,20 +20,17 @@
 //!
 //! - **Sources** — the free builder functions [`ws_sub`] (frames only) and
 //!   [`ws_connect`] (frames + on-graph [`WsStatus`] + an outbound
-//!   [`WsSender`]) on a [`GraphBuilder`], and [`ws_connect_tapped`], which is
-//!   `ws_connect` plus a [`WsTap`] observing the session (see
-//!   [below](#recording-a-session-the-tap)).
+//!   [`WsSender`]) on a [`GraphBuilder`].
 //! - **Sink** — the [`WsSinkOps`] extension trait, enabled with
 //!   `use wingfoil::adapters::ws::WsSinkOps;`, which pushes graph values out
-//!   over the same connection. [`WsTappedSinkOps`] is its twin for a tapped
-//!   connection.
+//!   over the same connection.
 //!
 //! # Realtime only
 //!
 //! A live socket has no historical timeline to replay, so both factories
 //! **reject [`RunMode::HistoricalFrom`] at wiring** (register B2) rather than
-//! deadlocking the run. Record the session through a [`WsTap`] and replay
-//! *that* for a deterministic backtest.
+//! deadlocking the run. Record frames to a file or a `market` fixture and
+//! replay *that* for a deterministic backtest.
 //!
 //! # The connection loop
 //!
@@ -93,103 +90,6 @@
 //! never logged and never placed in an error message, and [`WsConfig`]'s
 //! `Debug` prints the closure as `<on_connect>` rather than its contents.
 //!
-//! # Recording a session: the tap
-//!
-//! A socket cannot be replayed, but what came over it can, if something wrote it
-//! down. [`ws_connect_tapped`] takes a [`WsTap`] — a callback handed every
-//! [`WsTapEvent`] with the engine time ([`Ctx::time`]) of the cycle it happened
-//! in: each frame received, each frame sent, and each [`WsStatus`] transition.
-//! This module only observes; the recording format and the replay source are the
-//! caller's.
-//!
-//! **It runs on the graph, not on the socket task.** The times are therefore the
-//! clock a replay runs on, not a wall-clock read taken near the socket, and a tap
-//! that returns an error aborts the run like any other failing node.
-//!
-//! **Order.** Everything reaches the one callback synchronously, so it sees one
-//! total order with non-decreasing times:
-//!
-//! - received frames and status transitions in the order the connection produced
-//!   them. *Every* transition, where [`WsConnection::status`] keeps only the
-//!   last in a cycle, and same-instant frames one by one in burst order;
-//! - a received frame before anything the graph sends in reaction to it, even in
-//!   the same cycle;
-//! - sent frames in the order they were queued.
-//!
-//! A frame sent in some cycle for an unrelated reason (a timer) and a frame
-//! received in that same cycle have no order the graph could know; they share a
-//! time, and come out in dispatch order.
-//!
-//! "Sent" means queued on the connection, which is the last the graph knows of
-//! it. A frame queued while the socket is down is reported then, not when a
-//! later connect flushes it.
-//!
-//! **No send can go around it.** [`WsSender::send`] works from any thread and so
-//! has no engine time to report. A tapped connection does not hand one out: it
-//! gives a [`WsTappedSender`], which stays on the graph thread and wants the
-//! cycle's [`Ctx`]. To send from another thread, bring the frames in through a
-//! channel source and use [`WsTappedSinkOps::ws_send_tapped`].
-//!
-//! **Credentials.** This module cannot tell which frames carry a secret, and a
-//! bare [`WsTap::new`] callback sees every frame verbatim. Whoever *does* know the
-//! protocol, usually the venue adapter built on this one, adds
-//! [`WsTap::redact`]. That is a wrapper: it takes ownership of the tap and becomes
-//! the only thing that can call it, so once it is on, no frame reaches the
-//! callback except through the hook. It also runs *before* any hook added earlier,
-//! so an adapter can accept a finished `WsTap` from its own caller, redact on top,
-//! and know the caller sees nothing it has not cleaned. (A hook was preferred to
-//! letting an adapter filter the connection's streams itself: after the
-//! frame/status split those streams no longer carry the order above.) Tap errors
-//! name the kind of event, never its contents.
-//!
-//! **What it does not see, on purpose:**
-//!
-//! - the payloads this module sends itself on every connect:
-//!   [`WsConfig::subscriptions`] and [`WsConfig::on_connect`] output. The
-//!   connection task sends them, not the graph, and a replay does not need them:
-//!   [`WsStatus::Connected`] marks the point they had all gone out. It also keeps
-//!   an auth frame rendered there out of the recording altogether;
-//! - control frames (`Ping`/`Pong`/`Close`), which never surface at all;
-//! - reliably, [`WsStatus::Failed`]. The error that aborts the run is right behind
-//!   it, and the abort wins when both land in one cycle. The run's own error is
-//!   the record of that.
-//!
-//! ```no_run
-//! use wingfoil::adapters::ws::{
-//!     WsConfig, WsRedaction, WsTap, WsTapEvent, ws_connect_tapped,
-//! };
-//! use wingfoil::prelude::*;
-//!
-//! # fn main() -> anyhow::Result<()> {
-//! let g = GraphBuilder::new();
-//! let tap = WsTap::new(|time, event| {
-//!     match event {
-//!         WsTapEvent::Message(direction, message) => {
-//!             println!("{time:?} {direction:?} {message:?}")
-//!         }
-//!         WsTapEvent::Status(status) => println!("{time:?} {status:?}"),
-//!         _ => {}
-//!     }
-//!     Ok(())
-//! })
-//! .redact(|_direction, message| match message.as_text() {
-//!     Some(text) if text.contains("\"op\":\"auth\"") => {
-//!         WsRedaction::Replace(r#"{"op":"auth"}"#.into())
-//!     }
-//!     _ => WsRedaction::Keep,
-//! });
-//!
-//! let connection = ws_connect_tapped(
-//!     &g,
-//!     RunMode::RealTime,
-//!     WsConfig::new("wss://example.invalid/stream"),
-//!     tap,
-//! )?;
-//! # let _ = connection;
-//! # Ok(())
-//! # }
-//! ```
-//!
 //! # TLS
 //!
 //! `ws://` works with the `ws` feature alone. `wss://` needs `ws-tls`, which
@@ -199,8 +99,8 @@
 //! # Deviations
 //!
 //! There is no legacy `ws` adapter, so there is no parity oracle and nothing to
-//! deviate *from*. Three departures from the `/new-adapter` conventions are worth
-//! naming, because all are deliberate:
+//! deviate *from*. Two departures from the `/new-adapter` conventions are worth
+//! naming, because both are deliberate:
 //!
 //! 1. **[`ws_connect`] returns a [`WsConnection`] struct rather than a
 //!    `*_with_status` tuple.** The convention (skill step 8a) assumes two
@@ -211,10 +111,8 @@
 //!    nothing.
 //! 2. **[`WsItem`] and [`WsItemOps`] are public despite being plumbing.** The
 //!    `#[op(build = …)]` demux impls are public, so their input type cannot be
-//!    private. No factory returns a [`WsItem`].
-//! 3. **The tap has no Python binding** (register D31): it would run a Python
-//!    callable per frame on the graph thread. [`WsConnection`]'s Python face is
-//!    unchanged.
+//!    private. [`ws_items`] returns the multiplexed stream itself, which is
+//!    the one to capture for a replay.
 //!
 //! One thing this adapter does **not** do, and deliberately: it never re-requests
 //! anything venue-specific after a reconnect. A [`WsStatus::Connected`]
@@ -244,8 +142,6 @@
 //! # }
 //! ```
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -667,166 +563,6 @@ impl WsSender {
 }
 
 // ---------------------------------------------------------------------------
-// Tap
-// ---------------------------------------------------------------------------
-
-/// Which way a tapped frame travelled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WsDirection {
-    /// Received from the peer.
-    Inbound,
-    /// Sent by the graph.
-    Outbound,
-}
-
-/// One thing that happened on a tapped connection. See [`WsTap`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WsTapEvent<'a> {
-    /// A data frame, received or sent.
-    Message(WsDirection, &'a WsMessage),
-    /// A session boundary.
-    Status(WsStatus),
-}
-
-impl WsTapEvent<'_> {
-    /// The event's kind, for an error message: never its contents.
-    fn kind(&self) -> &'static str {
-        match self {
-            WsTapEvent::Message(WsDirection::Inbound, _) => "an inbound frame",
-            WsTapEvent::Message(WsDirection::Outbound, _) => "an outbound frame",
-            WsTapEvent::Status(_) => "a status transition",
-        }
-    }
-}
-
-/// What a [`WsTap::redact`] hook decides about one frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WsRedaction {
-    /// Nothing secret in it: pass it on as it is.
-    Keep,
-    /// Pass this on instead, with the same direction and time.
-    Replace(WsMessage),
-    /// Pass nothing on. The tap never learns there was a frame, so prefer
-    /// [`Replace`](Self::Replace) where a recording should show the gap.
-    Omit,
-}
-
-type TapFn = Box<dyn FnMut(NanoTime, WsTapEvent<'_>) -> Result<()>>;
-
-/// An observer of everything that crosses a [`ws_connect_tapped`] connection,
-/// in order and on the graph's clock. The module docs
-/// ([Recording a session](self#recording-a-session-the-tap)) say exactly what it
-/// sees and what it does not.
-///
-/// It runs inside the graph's cycle, so it must not block: hand slow I/O to
-/// another thread.
-pub struct WsTap {
-    observe: TapFn,
-}
-
-impl WsTap {
-    /// Call `observe` with each event and the engine time of its cycle. An
-    /// error aborts the run.
-    ///
-    /// On its own this sees every frame **verbatim, credentials included**; add
-    /// [`redact`](Self::redact) wherever the protocol puts secrets in frames.
-    pub fn new(observe: impl FnMut(NanoTime, WsTapEvent<'_>) -> Result<()> + 'static) -> Self {
-        WsTap {
-            observe: Box::new(observe),
-        }
-    }
-
-    /// Put `redact` between the connection and this tap: from here on, frames
-    /// reach it only as `redact` returns them. Status transitions carry no
-    /// payload and pass straight through.
-    ///
-    /// Hooks stack, and **the last one added runs first**, so an earlier hook
-    /// sees only what a later one let through.
-    pub fn redact(
-        self,
-        mut redact: impl FnMut(WsDirection, &WsMessage) -> WsRedaction + 'static,
-    ) -> Self {
-        let mut observe = self.observe;
-        WsTap::new(move |time, event| {
-            let WsTapEvent::Message(direction, message) = event else {
-                return observe(time, event);
-            };
-            match redact(direction, message) {
-                WsRedaction::Keep => observe(time, event),
-                WsRedaction::Replace(clean) => {
-                    observe(time, WsTapEvent::Message(direction, &clean))
-                }
-                WsRedaction::Omit => Ok(()),
-            }
-        })
-    }
-
-    fn event(&mut self, time: NanoTime, event: WsTapEvent<'_>) -> Result<()> {
-        (self.observe)(time, event)
-            .with_context(|| format!("ws: the tap failed on {}", event.kind()))
-    }
-}
-
-/// The outbound half of a tapped connection: [`WsSender`], but every frame it
-/// queues is also reported to the [`WsTap`], at the sending cycle's time.
-///
-/// Usually driven with [`WsTappedSinkOps::ws_send_tapped`]. It is cheap to
-/// clone, and tied to the graph thread, since a send from anywhere else has no
-/// engine time:
-///
-/// ```compile_fail,E0277
-/// fn assert_send<T: Send>() {}
-/// assert_send::<wingfoil::adapters::ws::WsTappedSender>();
-/// ```
-#[derive(Clone)]
-pub struct WsTappedSender {
-    sender: WsSender,
-    tap: Rc<RefCell<WsTap>>,
-}
-
-impl WsTappedSender {
-    /// Queue `message` for the connection, and report it to the tap.
-    ///
-    /// `ctx` is the current cycle's, as handed to an [`Op`] or a
-    /// [`custom_node`](GraphBuilder::custom_node).
-    ///
-    /// # Errors
-    ///
-    /// As [`WsSender::send`], in which case the tap is not told, since nothing
-    /// was sent; or if the tap itself fails.
-    pub fn send(&self, ctx: &Ctx<'_>, message: impl Into<WsMessage>) -> Result<()> {
-        let message = message.into();
-        self.sender.send(message.clone())?;
-        self.tap.borrow_mut().event(
-            ctx.time(),
-            WsTapEvent::Message(WsDirection::Outbound, &message),
-        )
-    }
-}
-
-/// Wire the node that reports received frames and status transitions.
-///
-/// It hangs directly off the multiplexed source, because the split into frames
-/// and status is where their relative order is lost. That also puts it a layer
-/// ahead of anything that could react to a frame, and the engine dispatches
-/// layer by layer, so a frame is reported before its replies.
-fn tap_items(g: &GraphBuilder, items: &Stream<Burst<WsItem>>, tap: Rc<RefCell<WsTap>>) {
-    let slot = items.value_slot();
-    let _: Stream<()> = g.custom_node(&[items.upstream()], &[], Activation::NONE, move |ctx| {
-        let mut tap = tap.borrow_mut();
-        for item in slot.borrow().iter() {
-            let event = match item {
-                WsItem::Message(message) => WsTapEvent::Message(WsDirection::Inbound, message),
-                WsItem::Status(status) => WsTapEvent::Status(*status),
-            };
-            tap.event(ctx.time(), event)?;
-        }
-        Ok(Tick::Value(()))
-    });
-}
-
-// ---------------------------------------------------------------------------
 // Sources
 // ---------------------------------------------------------------------------
 
@@ -835,7 +571,7 @@ fn tap_items(g: &GraphBuilder, items: &Stream<Burst<WsItem>>, tap: Rc<RefCell<Ws
 ///
 /// Public only because the demultiplexing ops are — [`ws_sub`] and
 /// [`ws_connect`] split this apart for you, and neither returns it. Reach for
-/// it only if you are wiring the raw source yourself.
+/// it through [`ws_items`], to capture a session or to replay one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WsItem {
     /// A data frame from the venue.
@@ -858,18 +594,6 @@ pub struct WsConnection {
     pub status: Stream<WsStatus>,
     /// Outbound half — see [`WsSinkOps::ws_send`] to drive it from the graph.
     pub sender: WsSender,
-}
-
-/// Everything [`ws_connect_tapped`] gives you: [`WsConnection`] with a sender
-/// that reports to the tap.
-pub struct WsTappedConnection {
-    /// As [`WsConnection::messages`].
-    pub messages: Stream<Burst<WsMessage>>,
-    /// As [`WsConnection::status`].
-    pub status: Stream<WsStatus>,
-    /// Outbound half — see [`WsTappedSinkOps::ws_send_tapped`] to drive it from
-    /// the graph.
-    pub sender: WsTappedSender,
 }
 
 /// Stream frames from a WebSocket endpoint, reconnecting as needed.
@@ -914,41 +638,32 @@ pub fn ws_connect(
     })
 }
 
-/// [`ws_connect`], with `tap` observing the session: every frame in and out and
-/// every status transition, in order, stamped with engine time. See
-/// [Recording a session](self#recording-a-session-the-tap).
+/// One connection as a single stream: frames and status transitions together,
+/// in the order they happened, with the outbound sender beside it.
+///
+/// [`ws_sub`] and [`ws_connect`] are this followed by
+/// [`WsItemOps::ws_messages`] / [`WsItemOps::ws_status`]. Take it directly to
+/// **capture a session for replay**: write this one stream with any sink, and in
+/// the backtest read it back and apply the same two splitters. One stream keeps
+/// a transition and a frame that arrive in the same cycle in their order, which
+/// two separately captured streams would not. See the `ws_capture` example.
 ///
 /// # Errors
 ///
-/// As [`ws_sub`]. An error from the tap itself aborts the run.
-pub fn ws_connect_tapped(
+/// As [`ws_sub`].
+pub fn ws_items(
     g: &GraphBuilder,
     run_mode: RunMode,
     config: impl Into<WsConfig>,
-    tap: WsTap,
-) -> Result<WsTappedConnection> {
-    let (items, sender) = ws_items(g, run_mode, config.into())?;
-    let tap = Rc::new(RefCell::new(tap));
-    tap_items(g, &items, tap.clone());
-    Ok(WsTappedConnection {
-        messages: items.ws_messages(),
-        status: items.ws_status(),
-        sender: WsTappedSender { sender, tap },
-    })
-}
-
-/// The multiplexed source every factory is built on.
-fn ws_items(
-    g: &GraphBuilder,
-    run_mode: RunMode,
-    config: WsConfig,
 ) -> Result<(Stream<Burst<WsItem>>, WsSender)> {
+    let config = config.into();
     if let RunMode::HistoricalFrom(_) = run_mode {
         anyhow::bail!(
             "ws: RunMode::HistoricalFrom is unsupported — a WebSocket is a \
              live, unbounded, wall-clock-stamped stream with no historical \
-             timeline to replay; run it under RunMode::RealTime, or record its \
-             frames and replay the recording"
+             timeline to replay; run it under RunMode::RealTime, or capture \
+             `ws_items` with a file sink and replay that (the `ws_capture` \
+             example)"
         );
     }
     if config.url.starts_with("wss://") && !cfg!(feature = "ws-tls") {
@@ -1305,8 +1020,8 @@ impl Op for WsStatusOp {
 
 /// Splitting a multiplexed [`WsItem`] stream into its two halves.
 ///
-/// The source factories apply this for you; it is public for the same
-/// reason [`WsItem`] is.
+/// [`ws_sub`] and [`ws_connect`] apply this for you. Apply it yourself to
+/// [`ws_items`], or to a replay of what that captured.
 pub trait WsItemOps {
     /// Just the data frames, burst preserved.
     fn ws_messages(&self) -> Stream<Burst<WsMessage>>;
@@ -1367,222 +1082,9 @@ impl WsSinkOps for Stream<WsMessage> {
     }
 }
 
-/// Sending graph values out over a [`ws_connect_tapped`] connection.
-///
-/// Not in the [`prelude`](crate::prelude) — `use
-/// wingfoil::adapters::ws::WsTappedSinkOps;`.
-pub trait WsTappedSinkOps {
-    /// [`WsSinkOps::ws_send`], also reporting each frame to the connection's
-    /// [`WsTap`] at the time of the cycle that sent it.
-    fn ws_send_tapped(&self, sender: &WsTappedSender) -> Stream<()>;
-}
-
-impl WsTappedSinkOps for Stream<Burst<WsMessage>> {
-    fn ws_send_tapped(&self, sender: &WsTappedSender) -> Stream<()> {
-        send_tapped(self, sender, |burst| burst.as_slice())
-    }
-}
-
-impl WsTappedSinkOps for Stream<WsMessage> {
-    fn ws_send_tapped(&self, sender: &WsTappedSender) -> Stream<()> {
-        send_tapped(self, sender, std::slice::from_ref)
-    }
-}
-
-fn send_tapped<T: Clone + Default + 'static>(
-    stream: &Stream<T>,
-    sender: &WsTappedSender,
-    messages: fn(&T) -> &[WsMessage],
-) -> Stream<()> {
-    let sender = sender.clone();
-    let slot = stream.value_slot();
-    stream
-        .graph()
-        .custom_node(&[stream.upstream()], &[], Activation::NONE, move |ctx| {
-            for message in messages(&slot.borrow()) {
-                sender
-                    .send(ctx, message.clone())
-                    .context("ws_send_tapped: sending an outbound frame")?;
-            }
-            Ok(Tick::Value(()))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RunFor;
-
-    // The tap, on a scripted session rather than a socket: a historical run, so
-    // times are exact. `tests/ws_adapter.rs` covers the real connection.
-
-    type TapLog = Rc<RefCell<Vec<(u64, String)>>>;
-
-    fn describe(event: WsTapEvent<'_>) -> String {
-        match event {
-            WsTapEvent::Message(WsDirection::Inbound, m) => format!("in {:?}", m.as_text()),
-            WsTapEvent::Message(WsDirection::Outbound, m) => format!("out {:?}", m.as_text()),
-            WsTapEvent::Status(s) => format!("{s:?}"),
-        }
-    }
-
-    fn logging_tap(log: &TapLog) -> WsTap {
-        let log = log.clone();
-        WsTap::new(move |time, event| {
-            log.borrow_mut().push((u64::from(time), describe(event)));
-            Ok(())
-        })
-    }
-
-    /// Replay `session` into a tap, replying to each frame `x` with `re:x`.
-    /// Returns the frames that were queued for the peer.
-    fn run_session(session: Vec<(WsItem, u64)>, tap: WsTap) -> (Result<()>, Vec<WsMessage>) {
-        let g = GraphBuilder::new();
-        let items = g.replay(
-            session
-                .into_iter()
-                .map(|(item, t)| (item, NanoTime::new(t))),
-        );
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let tap = Rc::new(RefCell::new(tap));
-        tap_items(&g, &items, tap.clone());
-        let sender = WsTappedSender {
-            sender: WsSender { tx },
-            tap,
-        };
-        items
-            .ws_messages()
-            .map(|burst: &Burst<WsMessage>| {
-                burst
-                    .iter()
-                    .map(|m| format!("re:{}", m.as_text().unwrap_or_default()).into())
-                    .collect::<Burst<WsMessage>>()
-            })
-            .ws_send_tapped(&sender);
-        let result = g
-            .build()
-            .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever);
-        (result, std::iter::from_fn(|| rx.try_recv().ok()).collect())
-    }
-
-    fn text(s: &str) -> WsItem {
-        WsItem::Message(s.into())
-    }
-
-    fn entries(expected: &[(u64, &str)]) -> Vec<(u64, String)> {
-        expected
-            .iter()
-            .map(|(t, e)| (*t, (*e).to_owned()))
-            .collect()
-    }
-
-    #[test]
-    fn tap_reports_a_session_in_order_with_engine_times() {
-        let log = TapLog::default();
-        let (result, sent) = run_session(
-            vec![
-                (WsItem::Status(WsStatus::Connected), 10),
-                (text("a"), 20),
-                // One instant: a last frame, the drop, and the reconnect. The
-                // status stream would keep only the final transition.
-                (text("b"), 30),
-                (text("c"), 30),
-                (WsItem::Status(WsStatus::Reconnecting { attempt: 1 }), 30),
-                (WsItem::Status(WsStatus::Connected), 30),
-                (text("d"), 30),
-            ],
-            logging_tap(&log),
-        );
-        result.expect("the run succeeds");
-        assert_eq!(
-            *log.borrow(),
-            entries(&[
-                (10, "Connected"),
-                (20, "in Some(\"a\")"),
-                (20, "out Some(\"re:a\")"),
-                (30, "in Some(\"b\")"),
-                (30, "in Some(\"c\")"),
-                (30, "Reconnecting { attempt: 1 }"),
-                (30, "Connected"),
-                (30, "in Some(\"d\")"),
-                (30, "out Some(\"re:b\")"),
-                (30, "out Some(\"re:c\")"),
-                (30, "out Some(\"re:d\")"),
-            ])
-        );
-        let expected: Vec<WsMessage> = ["re:a", "re:b", "re:c", "re:d"].map(Into::into).to_vec();
-        assert_eq!(sent, expected, "the peer is sent what the tap was told");
-    }
-
-    /// `redact` covers both directions, leaves the wire alone, and runs ahead
-    /// of a hook added before it.
-    #[test]
-    fn redaction_stands_between_the_frames_and_everything_earlier() {
-        let log = TapLog::default();
-        let seen_by_earlier_hook = Rc::new(RefCell::new(Vec::new()));
-        let seen = seen_by_earlier_hook.clone();
-        let tap = logging_tap(&log)
-            .redact(move |_, message| {
-                seen.borrow_mut().push(message.clone());
-                WsRedaction::Keep
-            })
-            .redact(|_, message| match message.as_text() {
-                Some(t) if t.contains("drop-me") => WsRedaction::Omit,
-                Some(t) if t.contains("hunter2") => {
-                    WsRedaction::Replace(t.replace("hunter2", "***").into())
-                }
-                _ => WsRedaction::Keep,
-            });
-        let (result, sent) = run_session(
-            vec![
-                (WsItem::Status(WsStatus::Connected), 1),
-                (text("key=hunter2"), 2),
-                (text("drop-me hunter2"), 3),
-                (text("plain"), 4),
-            ],
-            tap,
-        );
-        result.expect("the run succeeds");
-        assert_eq!(
-            *log.borrow(),
-            entries(&[
-                (1, "Connected"),
-                (2, "in Some(\"key=***\")"),
-                (2, "out Some(\"re:key=***\")"),
-                (4, "in Some(\"plain\")"),
-                (4, "out Some(\"re:plain\")"),
-            ])
-        );
-        assert!(
-            !format!("{:?}", seen_by_earlier_hook.borrow()).contains("hunter2"),
-            "an earlier hook saw a frame the later one had not cleaned"
-        );
-        assert!(
-            sent.contains(&"re:key=hunter2".into()),
-            "redaction is for the tap, not the peer: {sent:?}"
-        );
-    }
-
-    /// A failing tap aborts the run, saying what it failed on without quoting it.
-    #[test]
-    fn a_failing_tap_aborts_the_run_with_context() {
-        for (direction, kind) in [
-            (WsDirection::Inbound, "an inbound frame"),
-            (WsDirection::Outbound, "an outbound frame"),
-        ] {
-            let tap = WsTap::new(move |_, event| match event {
-                WsTapEvent::Message(d, _) if d == direction => anyhow::bail!("disk full"),
-                _ => Ok(()),
-            });
-            let (result, _) = run_session(vec![(text("hunter2"), 1), (text("later"), 2)], tap);
-            let message = format!("{:#}", result.expect_err("the tap failed"));
-            assert!(
-                message.contains("disk full") && message.contains(kind),
-                "unexpected error: {message}"
-            );
-            assert!(!message.contains("hunter2"), "leaked a frame: {message}");
-        }
-    }
 
     #[test]
     fn redacts_userinfo() {
