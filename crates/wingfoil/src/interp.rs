@@ -2587,8 +2587,7 @@ impl Builder {
         //     membership bitmap tested against `Kernel::due`. Seeding is
         //     therefore O(#fired), not O(#sources) and not O(N).
         //
-        // Dispatch orders the per-cycle work set by ascending node **index**
-        // (see `Runner::run`). Wiring order is a valid topological order over
+        // Wiring order is a valid topological order over
         // *all* edges — active and passive — since the fluent API forces a
         // stream to exist before it is referenced, so index order processes
         // every node after everything it reads. That is what lets passive
@@ -2738,9 +2737,9 @@ pub enum Dispatch {
 /// neighbours ([`active_downs`](Runner::active_downs)) dirty. The work set is
 /// drained in ascending **`(layer, index)`** order ([`layer`](Runner::layer) =
 /// longest path over active *and* passive edges), so each node fires exactly
-/// once after everything it reads — glitch-free, single-fire, and
-/// byte-identical to the previous full-index sweep, which index order alone
-/// already satisfied on a static graph.
+/// once after everything it reads — glitch-free, single-fire, and the same
+/// values as the previous full-index sweep. The order of two nodes with no
+/// path between them is *not* the sweep's — see [`Dispatch`].
 ///
 /// # Not `Send`
 ///
@@ -3220,7 +3219,7 @@ impl Runner {
         // never grows once its own layer is processed, so draining it fully is
         // safe and each node fires exactly once after everything it reads.
         // Sorting each bucket by index reproduces legacy's within-layer wiring
-        // order (byte-identical to the full-index sweep).
+        // order.
         //
         // The *occupied* layers are found through `occupied`, a bitmask with one
         // bit per layer, rather than by walking `0..=max_layer` and testing each
@@ -3323,8 +3322,9 @@ impl Runner {
     /// The original full topological sweep, retained as a reference oracle:
     /// every cycle it walks **all** nodes in wiring order and runs those whose
     /// active upstream ticked (or which the kernel marked dirty) — `O(N)` per
-    /// cycle regardless of how many nodes fire. Observably identical to
-    /// [`run_cycles_sparse`](Runner::run_cycles_sparse); kept for differential
+    /// cycle regardless of how many nodes fire. The same values as
+    /// [`run_cycles_sparse`](Runner::run_cycles_sparse), in wiring order rather
+    /// than layer order; kept for differential
     /// testing and benchmarking (see [`Dispatch`]).
     fn run_cycles_full_sweep(&mut self, kernel: &mut Kernel) -> Option<anyhow::Error> {
         let n = self.nodes.len();

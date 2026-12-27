@@ -76,6 +76,32 @@ wingfoil::nitro! {
     }
 }
 
+// A join sits below its *deepest* input, and a variadic fan-in below every
+// leg, so each lands after the lone sink on the short leg.
+wingfoil::nitro! {
+    fn joins(g: &GraphBuilder) -> Stream<u64> {
+        let src = g.ticker(Duration::from_nanos(100)).count();
+        let deep = src.map(|n| *n).map(|n| *n);
+        let short = src.map(|n| *n);
+        let merged = deep.merge_all(&[&short, &src]);
+        let sink_merged = merged.for_each(|_| { seen("merged"); Ok(()) });
+        let joined = deep.join(&short, |a, b| *a + *b);
+        let sink_joined = joined.for_each(|_| { seen("joined"); Ok(()) });
+        let sink_short = short.for_each(|_| { seen("short"); Ok(()) });
+        src
+    }
+}
+
+// An island with two inputs and a sink on each. Inside, the inputs are level.
+wingfoil::nitro! {
+    fn two_inputs(g: &GraphBuilder, a: &Stream<u64>, b: &Stream<u64>) -> Stream<u64> {
+        let sink_a = a.for_each(|_| { seen("a"); Ok(()) });
+        let sink_b = b.for_each(|_| { seen("b"); Ok(()) });
+        let out = a.map(|n| *n);
+        out
+    }
+}
+
 /// Run one block on all three tiers and return what each recorded.
 macro_rules! all_tiers {
     ($module:ident) => {{
@@ -127,4 +153,56 @@ fn a_passive_edge_counts_toward_depth_on_every_tier() {
     assert_eq!(cycle.repeat(3), interpreted);
     assert_eq!(interpreted, compiled, "compiled must match interpreted");
     assert_eq!(interpreted, nested, "nested must match interpreted");
+}
+
+#[test]
+fn a_join_runs_below_its_deepest_input_on_every_tier() {
+    let (interpreted, compiled, nested) = all_tiers!(joins);
+    let cycle = ["short", "merged", "joined"];
+    assert_eq!(cycle.repeat(3), interpreted);
+    assert_eq!(interpreted, compiled, "compiled must match interpreted");
+    assert_eq!(interpreted, nested, "nested must match interpreted");
+}
+
+/// Run `two_inputs` flat and as an island, `a` being `extra` maps deeper than
+/// `b` in the graph around it.
+fn two_inputs_at(extra: usize) -> (Vec<&'static str>, Vec<&'static str>) {
+    let _serial = SERIAL.lock().expect("SERIAL mutex poisoned");
+    take();
+    let mut logs = Vec::new();
+    for island in [false, true] {
+        let g = GraphBuilder::new();
+        let src = g.ticker(Duration::from_nanos(100)).count();
+        let mut a = src.map(|n| *n);
+        for _ in 0..extra {
+            a = a.map(|n| *n);
+        }
+        let b = src.map(|n| *n);
+        let _out = if island {
+            two_inputs::nested(&g, &a, &b)
+        } else {
+            two_inputs::wire(&g, &a, &b)
+        };
+        g.build().run(HISTORICAL, CYCLES).expect("run");
+        logs.push(take());
+    }
+    let island = logs.pop().expect("two runs");
+    (logs.pop().expect("two runs"), island)
+}
+
+#[test]
+fn an_island_matches_the_flat_wiring_when_its_inputs_are_level() {
+    let (flat, island) = two_inputs_at(0);
+    assert_eq!(["a", "b"].repeat(3), flat);
+    assert_eq!(flat, island);
+}
+
+/// The island's one documented difference: it cannot see how deep its inputs
+/// sit outside, so it keeps its own order where the flat wiring follows the
+/// outer depths. Pinned so a change to either side is a decision.
+#[test]
+fn an_island_orders_its_interior_without_regard_to_outer_depth() {
+    let (flat, island) = two_inputs_at(2);
+    assert_eq!(["b", "a"].repeat(3), flat);
+    assert_eq!(["a", "b"].repeat(3), island);
 }

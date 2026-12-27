@@ -140,9 +140,14 @@ from a source, counting every edge it reads — and then by wiring order within
 a layer. So of two sinks with no path between them, the one on the shallower
 branch runs first, wherever it was wired; adding a `map` to a branch can move
 its sink later in the cycle. Code that needs one node to run before another
-should say so with an edge rather than rely on this. A `nested()` island is
-one node to the graph around it: its interior keeps this order, but all of it
-runs at the island's position. `tests/tier_dispatch_order.rs` pins the rule.
+should say so with an edge rather than rely on this.
+
+A `nested()` island is the exception at its edge. It is one node to the graph
+around it, so all of its interior runs at the island's position, and it cannot
+see how deep its inputs sit outside: it orders its interior as if they were
+level. An island with no inputs, or with inputs equally deep, matches the same
+wiring laid flat; one whose inputs differ in depth can run two of its sinks
+the other way round. `tests/tier_dispatch_order.rs` pins all of this.
 
 The interpreted engine is the one to develop against: it honours the
 `instrument-*` span features and supports dynamic graph surgery, neither of
