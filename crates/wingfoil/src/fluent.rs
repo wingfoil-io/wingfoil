@@ -2432,8 +2432,8 @@ impl<T: 'static> StreamOps<T> for Stream<T> {
         // reads it each cycle. Stays on this thread (not `Send`).
         let to_worker: Rc<RefCell<Option<ChannelSender<T>>>> = Rc::new(RefCell::new(None));
         // Send-sink: forward each input value (timestamped, one per instant) to
-        // the worker. Being the receiver's trigger, its lower layer runs first
-        // each cycle, so the input is sent before the receiver blocks for output.
+        // the worker. The receiver is wired after it and triggered by it, so
+        // each cycle sends its input before the receiver blocks for output.
         let cell = to_worker.clone();
         let sink = self.with_time().for_each(move |tv: &(NanoTime, T)| {
             if let Some(s) = cell.borrow().as_ref() {

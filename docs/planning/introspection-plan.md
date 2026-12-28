@@ -65,7 +65,7 @@ rather than a subsystem.
   and the one legacy's GML flattened away.
 - **A per-node tick flag, written every cycle.** The dispatch loop already does
   `self.ticked.borrow_mut()[i] = did` (`interp.rs:3074`), and already maintains
-  aggregate counters `node_visits` / `layer_visits` (`interp.rs:3112`). Per-node
+  aggregate counters `node_visits` / `scan_steps`. Per-node
   tick *counts* are an increment beside a write that already happens.
 - **An `Rc`-sharing pattern for getting engine state out.** `ticked` is an
   `Rc<RefCell<Vec<bool>>>` shared between `Builder`, `Runner` and nodes. Any

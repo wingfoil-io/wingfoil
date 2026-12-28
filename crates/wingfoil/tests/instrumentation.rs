@@ -157,7 +157,7 @@ fn each_node_execution_emits_a_cycle_node_span() {
         assert!(!node.is_empty(), "empty node label");
     }
 
-    // The first cycle walks the graph in dispatch (layer, index) order.
+    // The first cycle walks the graph in dispatch order, i.e. wiring order.
     let first_cycle: Vec<&str> = spans[..3]
         .iter()
         .map(|s| s.field("index").unwrap())

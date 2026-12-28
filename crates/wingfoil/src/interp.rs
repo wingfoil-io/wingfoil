@@ -8,8 +8,8 @@
 //! monomorphized function* a compiled runner calls; the engines share
 //! semantics by construction.
 //!
-//! Execution model: a sparse dirty-list (see `docs/planning/port-plan.md` "Phase 4.5"). At `build()`
-//! each node gets an *active-downstream* adjacency list. Each cycle seeds a
+//! Execution model: a sparse dirty-list. At `build()` each node gets an
+//! *active-downstream* adjacency list. Each cycle seeds a
 //! work set from the frontier — `always` busy-poll ops and kernel-marked
 //! callback-activated ops (tickers, `delay` pops, feedback source, channel
 //! replay) — then propagates the tick frontier forward: a node that ticks
@@ -2584,9 +2584,7 @@ impl Builder {
         // (see `Runner::drain_cycle`). Wiring order is a valid topological order over
         // *all* edges — active and passive — since the fluent API forces a
         // stream to exist before it is referenced, so index order processes
-        // every node after everything it reads. That is what lets passive
-        // reads (e.g. `sample` of a `delay`ed slot) observe the same value the
-        // old full-index sweep produced, without tracking passive edges here.
+        // every node after everything it reads, by either kind of edge.
         //
         // The sort key is therefore the node's `rank`, which starts out as its
         // index and only departs from it when a *dynamic* splice puts a node
@@ -2756,8 +2754,8 @@ pub enum Dispatch {
 }
 
 /// Executes a wired graph. Dispatch is a sparse dirty-list, so per-cycle work
-/// is proportional to the nodes that actually fire, not the graph size `N`. Each cycle seeds a work
-/// set from the frontier ([`always_nodes`](Runner::always_nodes) busy-poll ops
+/// is proportional to the nodes that actually fire, not the graph size `N`.
+/// Each cycle seeds a work set from the frontier ([`always_nodes`](Runner::always_nodes) busy-poll ops
 /// plus the kernel's [`due`](Kernel::due) list), then propagates the
 /// tick frontier forward: a node that ticks marks its active downstream
 /// neighbours ([`active_downs`](Runner::active_downs)) dirty. The work set is
@@ -3105,8 +3103,8 @@ impl Runner {
         for node in &mut self.nodes {
             (node.reset)();
         }
-        // Defensive: every run leaves `ticked` all-false (each cycle clears the
-        // nodes it fired), but clear it anyway so reset is self-contained.
+        // A cycle clears the flags of the nodes it fired, but one that failed
+        // part-way did not get that far.
         for t in self.ticked.borrow_mut().iter_mut() {
             *t = false;
         }
@@ -3277,10 +3275,12 @@ impl Runner {
 
     /// The original full topological sweep, retained as a reference oracle:
     /// every cycle it walks **all** nodes in [`rank`](Runner::rank) order
-    /// (wiring order) and runs those whose active upstream ticked (or which the kernel marked dirty) — `O(N)` per
-    /// cycle regardless of how many nodes fire. Observably identical to
-    /// [`run_cycles_sparse`](Runner::run_cycles_sparse); kept for differential
-    /// testing and benchmarking (see [`Dispatch`]).
+    /// (wiring order) and runs those whose active upstream ticked (or which the
+    /// kernel marked dirty) — `O(N)` per cycle regardless of how many nodes
+    /// fire. Observably identical to
+    /// [`run_cycles_sparse`](Runner::run_cycles_sparse), side-effect order
+    /// included; kept for differential testing and benchmarking (see
+    /// [`Dispatch`]).
     fn run_cycles_full_sweep(&mut self, kernel: &mut Kernel) -> Option<anyhow::Error> {
         let n = self.nodes.len();
         let mut dirty = vec![false; n];
@@ -3289,7 +3289,7 @@ impl Runner {
         // chosen child through this buffer *only* — the child has no active
         // upstream and no activation of its own — so a sweep that never drained
         // it silently dropped every demuxed tick and grew `marks` without bound
-        // for the whole run. Wiring order puts a child after its parent, so
+        // for the whole run. Rank order puts a child after its parent, so
         // absorbing the marks as each node is visited fires it in the same cycle,
         // exactly as the sparse drain does.
         let mut marked = vec![false; n];
@@ -3543,9 +3543,12 @@ impl Runner {
                     runner: self,
                     kernel: &mut kernel,
                     appended: Vec::new(),
+                    refused: None,
                 };
-                if let Err(e) = between(&mut ext, cycles) {
-                    first_err = Some(e);
+                let hook = between(&mut ext, cycles);
+                // The refused splice came first, so it wins over the hook's own.
+                first_err = ext.refused.take().or(hook.err());
+                if first_err.is_some() {
                     break;
                 }
             }
@@ -3591,8 +3594,8 @@ impl Runner {
     /// Append a node to the *live* graph, growing every parallel structure the
     /// sparse engine keeps (`nodes`, `ticked`, `active_downs`, `passive_downs`,
     /// `rank`/`order`, `is_seed`, and `always_nodes` if it busy-polls) and wiring
-    /// its reverse edges. It ranks last. `active_ups`/`passive_ups` reference existing
-    /// (lower-index) nodes, so no existing node's order changes — pure append.
+    /// its reverse edges. It ranks last: `active_ups`/`passive_ups` reference
+    /// existing nodes, so no existing node's order changes — pure append.
     fn rt_append_node(
         &mut self,
         active_ups: Vec<usize>,
@@ -3637,14 +3640,14 @@ impl Runner {
         idx
     }
 
-    /// Splice an edge from existing `new` into existing `caller`, then
-    /// re-establish dispatch order. An active edge (`active`) records
-    /// `caller`→`active_ups` + the reverse `active_downs[new]` so `new`'s tick
-    /// re-fires `caller`; a passive edge records `passive_ups`/`passive_downs`
-    /// only. `caller` may now depend on a *higher-ranked* `new`, so
-    /// `rank_before_reader` moves `new` ahead of it first.
-    fn splice_upstream(&mut self, caller: usize, new: usize, active: bool) {
-        self.rank_before_reader(new, caller);
+    /// Splice an edge from existing `new` into existing `caller`. An active edge
+    /// (`active`) records `caller`→`active_ups` + the reverse
+    /// `active_downs[new]` so `new`'s tick re-fires `caller`; a passive edge
+    /// records `passive_ups`/`passive_downs` only. `caller` may now depend on a
+    /// *higher-ranked* `new`, so `rank_before_reader` moves `new` ahead of it
+    /// first. An error means the edge was refused and the graph is unchanged.
+    fn splice_upstream(&mut self, caller: usize, new: usize, active: bool) -> Result<()> {
+        self.rank_before_reader(new, caller)?;
         if active {
             self.nodes[caller].active_ups.push(new);
             self.active_downs[new].push(caller);
@@ -3652,6 +3655,7 @@ impl Runner {
             self.nodes[caller].passive_ups.push(new);
             self.passive_downs[new].push(caller);
         }
+        Ok(())
     }
 
     /// Give `new` a rank below `caller`'s, so `caller` can read it: `new`, and
@@ -3660,23 +3664,21 @@ impl Runner {
     /// nodes they move past keep their relative order. A no-op when `new`
     /// already ranks first.
     ///
-    /// Costs `O(nodes ranked after caller)`, at a cycle boundary. That does not
-    /// grow with splices already done: their nodes rank before the caller.
+    /// Costs `O(nodes ranked after caller)`, at a cycle boundary: they all shift
+    /// up. That does not grow with splices already done, whose nodes rank before
+    /// the caller.
     ///
-    /// # Panics
-    ///
-    /// If `new` already reads `caller`, since the splice would close a cycle and
-    /// no order could serve it.
-    fn rank_before_reader(&mut self, new: usize, caller: usize) {
+    /// Errors, changing nothing, if `new` already reads `caller`: the splice
+    /// would close a cycle, which no order could serve.
+    fn rank_before_reader(&mut self, new: usize, caller: usize) -> Result<()> {
         let (lo, hi) = (self.rank[caller], self.rank[new]);
         if hi < lo {
-            return;
+            return Ok(());
         }
-        // `moves[r - lo]`: the node of rank `r` is `new` or upstream of it. An
-        // upstream ranks below its reader, so nothing past `hi` can qualify, and
-        // one below `lo` cannot lead back up to `caller`.
-        let mut moves = vec![false; hi - lo + 1];
-        moves[hi - lo] = true;
+        // The ranks that move. An upstream ranks below its reader, so nothing
+        // past `hi` can turn up, and a node below `lo` cannot lead back up to
+        // `caller`.
+        let mut moving = std::collections::BTreeSet::from([hi]);
         let mut stack = vec![new];
         while let Some(node) = stack.pop() {
             for &u in self.nodes[node]
@@ -3685,29 +3687,33 @@ impl Runner {
                 .chain(self.nodes[node].passive_ups.iter())
             {
                 let r = self.rank[u];
-                if r >= lo && !std::mem::replace(&mut moves[r - lo], true) {
+                if r >= lo && moving.insert(r) {
                     stack.push(u);
                 }
             }
         }
-        assert!(
-            !moves[0],
-            "splicing node {new} ({}) upstream of node {caller} ({}) would close a cycle",
-            self.nodes[new].label, self.nodes[caller].label
-        );
-        let region = &self.order[lo..=hi];
-        let pick = |moved: bool| {
-            region
-                .iter()
-                .zip(&moves)
-                .filter(move |&(_, &m)| m == moved)
-                .map(|(&node, _)| node)
-        };
-        let reordered: Vec<usize> = pick(true).chain(pick(false)).collect();
-        for (r, node) in (lo..).zip(reordered) {
-            self.order[r] = node;
-            self.rank[node] = r;
+        if moving.contains(&lo) {
+            bail!(
+                "splicing node {new} ({}) upstream of node {caller} ({}) would close a cycle: \
+                 it already reads that node",
+                self.nodes[new].label,
+                self.nodes[caller].label
+            );
         }
+        let moved: Vec<usize> = moving.iter().map(|&r| self.order[r]).collect();
+        // Close up the ranks they leave, from the top: each run of staying nodes
+        // shifts up by the number of moving ones above it.
+        let (mut end, mut shift) = (hi + 1, 0);
+        for &r in moving.iter().rev() {
+            self.order.copy_within(r + 1..end, r + 1 + shift);
+            (end, shift) = (r, shift + 1);
+        }
+        self.order.copy_within(lo..end, lo + shift);
+        self.order[lo..lo + shift].copy_from_slice(&moved);
+        for (r, &node) in self.order[lo..=hi].iter().enumerate() {
+            self.rank[node] = lo + r;
+        }
+        Ok(())
     }
 
     /// Unlink node `idx` from the live graph and run its lifecycle teardown.
@@ -3810,6 +3816,9 @@ pub struct Extension<'r> {
     /// `add_upstream(recycle = true)` knows which of `new`'s upstream cone is
     /// freshly added (walk into) vs. pre-existing (an attachment point).
     appended: Vec<usize>,
+    /// The first splice this scope refused because it would close a cycle.
+    /// Whoever opened the scope aborts the run with it.
+    refused: Option<anyhow::Error>,
 }
 
 #[cfg(feature = "dynamic-graph")]
@@ -3978,10 +3987,13 @@ impl Extension<'_> {
 
     /// Splice `new` in as an upstream of the existing `caller`. An `active`
     /// edge re-fires `caller` whenever `new` ticks; a passive edge is read-only.
-    /// Either way `new` is moved ahead of `caller` in the dispatch order, along
-    /// with anything `new` reads that ran after `caller`, so `caller` keeps
-    /// reading current values. Nothing else changes order. Panics if `new`
-    /// already depends on `caller`.
+    /// Either way `new` is moved to just ahead of `caller` in the dispatch
+    /// order, along with anything `new` reads that ran after `caller`, so
+    /// `caller` reads current values. Nothing else changes order. The move costs
+    /// time proportional to the nodes that run after `caller`.
+    ///
+    /// If `new` already depends on `caller` the edge would close a cycle. It is
+    /// not made, and the run ends with an error at this boundary.
     ///
     /// With `recycle = true`, the newly appended region feeding `new` is
     /// scheduled to fire at `time + 1` in dependency order (its attachment
@@ -3998,7 +4010,10 @@ impl Extension<'_> {
     ) {
         let caller = caller.as_handle();
         let new = new.as_handle();
-        self.runner.splice_upstream(caller.idx, new.idx, active);
+        if let Err(e) = self.runner.splice_upstream(caller.idx, new.idx, active) {
+            self.refused.get_or_insert(e);
+            return;
+        }
         if recycle {
             self.runner
                 .recycle_schedule(new.idx, &self.appended, self.kernel);
@@ -4203,11 +4218,15 @@ impl Builder {
                             runner,
                             kernel,
                             appended: Vec::new(),
+                            refused: None,
                         };
                         let h = f(&mut ext, key.clone());
                         let slot = ext.runner.rt_slot(h);
                         let caller = ext.runner.rt_make_handle::<V>(idx);
                         ext.add_upstream(caller, h, true, true);
+                        if let Some(e) = ext.refused.take() {
+                            return Err(e);
+                        }
                         store_ins.borrow_mut().store_insert(
                             key,
                             LiveStream {
@@ -4654,6 +4673,52 @@ mod tests {
         assert!(set.words.iter().chain(&set.summary).all(|&w| w == 0));
         // One step per rank popped, one per summary word found empty.
         assert_eq!(7 + 3, steps);
+    }
+
+    /// Against a `BTreeSet`, over random inserts made before and during a drain,
+    /// at sizes either side of a word and a summary word.
+    #[test]
+    fn dirty_set_matches_an_ordered_set() {
+        let mut rng = 1u64;
+        let mut rand = move |n: usize| {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as usize % n
+        };
+        for n in [1, 2, 63, 64, 65, 4_095, 4_096, 4_097, 8_192, 8_193] {
+            // One set across all the rounds, as one run keeps one across cycles.
+            let mut set = DirtySet::new(n);
+            for _ in 0..50 {
+                let mut model = std::collections::BTreeSet::new();
+                for r in [0, n - 1] {
+                    if rand(2) == 0 {
+                        set.insert(r);
+                        model.insert(r);
+                    }
+                }
+                for _ in 0..rand(20) {
+                    let r = rand(n);
+                    set.insert(r);
+                    model.insert(r);
+                }
+                let (mut next, mut steps) = (0, 0);
+                while let Some(got) = set.pop(&mut next, &mut steps) {
+                    assert_eq!(model.pop_first(), Some(got), "{n} ranks");
+                    // A downstream always ranks above the node that marks it.
+                    for _ in 0..rand(3) {
+                        let above = got + 1 + rand(200);
+                        if above < n && rand(3) > 0 {
+                            set.insert(above);
+                            model.insert(above);
+                        }
+                    }
+                }
+                assert!(model.is_empty(), "{n} ranks, left {model:?}");
+                assert!(set.words.iter().chain(&set.summary).all(|&w| w == 0));
+            }
+        }
+        assert_eq!(None, DirtySet::new(0).pop(&mut 0, &mut 0));
     }
 
     #[test]
