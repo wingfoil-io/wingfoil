@@ -134,15 +134,6 @@ and returns the same output tuple. `Tier::default()` reads `WINGFOIL_TIER`,
 falling back to the build profile — and since both engines are in the binary
 regardless, that variable flips tiers **without a rebuild**.
 
-**Every tier runs a cycle's nodes in wiring order**, so they agree on side
-effects as well as values: of two sinks with no path between them, the one
-wired first runs first, however deep each sits. A `nested()` island runs its
-interior at its own place in that order, exactly where the same wiring laid
-flat would. Runtime splices are the one exception, and only the interpreted
-engine has them: a node spliced beneath a caller wired before it runs just
-before that caller. `tests/tier_dispatch_order.rs` and `tests/dynamic_graph.rs`
-pin this.
-
 The interpreted engine is the one to develop against: it honours the
 `instrument-*` span features and supports dynamic graph surgery, neither of
 which the monomorphized tiers have. Error context is *not* a difference — all
@@ -151,6 +142,34 @@ name the user wrote (`node 5 (odd_str: map) cycle`, `island node 5 (…)`) where
 the interpreted engine has only the op's `type_name` (`node 5 (Map) cycle`).
 The labels are `&'static str`s baked in at expansion time, so they cost nothing
 until something fails.
+
+### Wiring order is the dispatch order
+
+**What is wired first runs first, on every tier.** The nodes that fire in a
+cycle run in the order they were wired. A stream has to exist before anything
+can read it, so that order already puts every node after everything it reads,
+and it also settles the order of nodes with *no* path between them: of two
+sinks, the one wired first runs first, however deep each sits. The tiers
+therefore agree on side effects as well as values, and a `nested()` island runs
+its interior exactly where the same wiring laid flat would. To change the order
+of two side effects, change the order you wire them in.
+
+**Nodes added at runtime** (`dynamic-graph`, interpreted only) follow the same
+rule until a splice contradicts it:
+
+- An appended node runs after everything already in the graph.
+- Splicing it upstream of an existing node moves it to **just before that
+  node**, along with anything it reads that ran later than that node. Several
+  nodes spliced onto one caller run in the order they were spliced.
+- Everything else keeps its relative order.
+- A splice that would close a cycle is refused, and the run ends with an error.
+
+The move shifts every node that runs after the caller, so a splice costs
+`O(nodes after the caller)`: measured at about 0.5 ns each, 5.5 µs for 10,000.
+It is paid once, at the cycle boundary; the cycles themselves cost the same
+afterwards.
+
+`tests/tier_dispatch_order.rs` and `tests/dynamic_graph.rs` pin all of this.
 
 ### Wiring is open, `Stream` is closed
 
