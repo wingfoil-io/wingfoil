@@ -75,8 +75,8 @@
 //! one decoded record batch (and its `Vec<T>`) at a time, and
 //! [`ArrowReadOptions::buffer_size`] bounds how many timestamp-groups the
 //! producer may run ahead of the graph. The default is bounded; `None` opts in
-//! to an unbounded look-ahead. Batches are whatever the writer wrote — one per
-//! tick from this adapter's sink by default, up to
+//! to an unbounded look-ahead. Batches are whatever the writer wrote — from
+//! this adapter's sink, up to
 //! [`batch_size`](ArrowWriteOptions::batch_size) rows — so there is no
 //! reader-side batch size.
 //!
@@ -372,7 +372,9 @@ pub struct ArrowWriteOptions {
     /// That wake-up is a cycle of the graph like any other. A real-time run
     /// counted in cycles (`RunFor::Cycles`) spends one on it, and a run that
     /// would otherwise end with nothing left to do lasts until the pending rows
-    /// are written. `None` or `flush_every_tick` gives neither.
+    /// are written. `None` or `flush_every_tick` gives neither, and nor does an
+    /// interval too long to come up (`Duration::MAX`), which is never
+    /// scheduled.
     pub flush_interval: Option<Duration>,
     /// Name of the leading graph-time column, a nanosecond `Timestamp` with no
     /// time zone; `None` writes `T`'s columns only. Default `Some("time")`,
@@ -934,6 +936,56 @@ mod tests {
     #[test]
     fn read_default_is_bounded() {
         assert_eq!(ArrowReadOptions::default().buffer_size, Some(1024));
+    }
+
+    /// A file of two one-row batches, and where its header and first batch end.
+    fn two_batches(name: &str) -> (PathBuf, u64, u64) {
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = |n| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![n]))]).unwrap()
+        };
+        let mut writer = StreamWriter::try_new(Vec::new(), &schema).unwrap();
+        let header = writer.get_ref().len() as u64;
+        writer.write(&batch(1)).unwrap();
+        let first = writer.get_ref().len() as u64;
+        writer.write(&batch(2)).unwrap();
+        let bytes = writer.into_inner().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "wingfoil_arrow_unit_{}_{name}.arrows",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        (path, header, first)
+    }
+
+    /// A read that ran out inside the first batch saw the file end there. By the
+    /// time it looks again a live recorder has finished that batch and written
+    /// another; those bytes are no evidence of damage, and are not scanned.
+    #[test]
+    fn the_damage_scan_stops_where_the_failed_read_did() {
+        let (path, header, first) = two_batches("scan");
+        let seen = header + (first - header) / 2;
+        assert!(!whole_message_after(&path, header, seen).unwrap());
+        // The same file read whole: the second batch is there to be found.
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(whole_message_after(&path, header, len).unwrap());
+        // A batch that ends exactly at the bound still counts.
+        assert!(whole_message_after(&path, 0, first).unwrap());
+    }
+
+    /// A file opened when it held only part of its header is judged on that
+    /// length, whatever it has grown to since.
+    #[test]
+    fn the_header_check_uses_the_length_at_open() {
+        let (path, header, _) = two_batches("header");
+        for len in [0, 3, 8, header - 1] {
+            assert!(ends_inside_header(&path, len).unwrap(), "{len}");
+        }
+        assert!(!ends_inside_header(&path, header).unwrap());
     }
 
     #[test]

@@ -444,7 +444,11 @@ where
                     move |_, _, _: &(), ctx| {
                         let mut sink = overdue.borrow_mut();
                         sink.flush_overdue(ctx.time())?;
-                        if let (RunMode::RealTime, Some(due)) = (ctx.run_mode(), sink.due()) {
+                        // A due time of `MAX` is an interval that never comes
+                        // up. Scheduling it would hold a run that has nothing
+                        // else to do open until then, which is for ever.
+                        let due = sink.due().filter(|due| *due != NanoTime::MAX);
+                        if let (RunMode::RealTime, Some(due)) = (ctx.run_mode(), due) {
                             ctx.schedule(due);
                         }
                         Ok(Tick::<()>::Quiet)
@@ -684,13 +688,17 @@ where
     fn write_pending(&mut self) -> Result<()> {
         let adapter = self.adapter;
         let Some(file) = self.open.as_mut() else {
-            if self.batch.pending() == 0 {
+            let lost = self.batch.pending();
+            if lost == 0 {
                 return Ok(());
             }
+            // Dropped, having been reported: kept, they would be reported
+            // again by every later run, and ride into a file opened later.
+            self.pending_since = None;
+            let _ = self.batch.take_batch();
             anyhow::bail!(
-                "{adapter}: {} pending rows but no open file (an earlier error closed it, or an \
-                 earlier run of this graph finished it: without `segments` a sink writes one run)",
-                self.batch.pending()
+                "{adapter}: {lost} rows not written, there being no open file (an earlier error \
+                 closed it, or an earlier run of this graph finished it)"
             );
         };
         let context = || format!("{adapter}: writing to {}", file.path.display());
@@ -701,7 +709,8 @@ where
         file.writer.write(&batch).with_context(context)
     }
 
-    /// Write what is pending and finish the open file, if any. Idempotent.
+    /// Write what is pending and finish the open file, if any. With no open
+    /// file, pending rows are an error, reported once.
     fn close_file(&mut self) -> Result<()> {
         if self.open.is_none() {
             // Rows with nowhere to go: the file was finished by an earlier run
