@@ -11,9 +11,7 @@
 //! construction (a live socket has no historical timeline), so its timestamps
 //! are wall-clock reads and there is nothing deterministic to assert about
 //! them. The historical-determinism convention applies to replay sources; the
-//! contract here is *what arrives, and in what order*. The tap tests compare its
-//! times with the graph's own (`with_time()`) for the same events; the exact-time
-//! versions, over a scripted session, are in the module's unit tests.
+//! contract here is *what arrives, and in what order*.
 #![cfg(feature = "ws")]
 
 use std::net::TcpListener as StdTcpListener;
@@ -25,8 +23,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use wingfoil::adapters::ws::{
-    WsBackoff, WsConfig, WsDirection, WsMessage, WsRedaction, WsSinkOps, WsStatus, WsTap,
-    WsTapEvent, WsTappedSinkOps, ws_connect, ws_connect_tapped, ws_sub,
+    WsBackoff, WsConfig, WsItem, WsMessage, WsSinkOps, WsStatus, ws_connect, ws_items, ws_sub,
 };
 use wingfoil::prelude::*;
 use wingfoil::{NanoTime, RunFor, RunMode};
@@ -47,9 +44,6 @@ enum Behaviour {
     Silent,
     /// Send every frame received straight back.
     Echo,
-    /// Echo the first frame received, then close — a drop the client causes, so
-    /// a test controls what happens before it.
-    EchoOnceThenClose,
     /// Accept the handshake and immediately close, without ever sending a
     /// frame — how a venue behaves when it rejects auth after the upgrade.
     CloseImmediately,
@@ -204,14 +198,6 @@ async fn serve(
         }
         Behaviour::CloseImmediately => {
             let _ = socket.close(None).await;
-        }
-        Behaviour::EchoOnceThenClose => {
-            if let Some(Ok(msg)) = socket.next().await {
-                record(&received, &msg);
-                if socket.send(msg).await.is_ok() {
-                    let _ = socket.close(None).await;
-                }
-            }
         }
         Behaviour::Echo => {
             while let Some(Ok(msg)) = socket.next().await {
@@ -832,222 +818,153 @@ fn frames_sent_before_connect_are_queued() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Tap
+// The multiplexed stream, and capturing it
 // ---------------------------------------------------------------------------
 
-/// An owned [`WsTapEvent`], to compare after the run.
-#[derive(Clone, Debug, PartialEq)]
-enum Tapped {
-    In(String),
-    Out(String),
-    Status(WsStatus),
+/// Every item `stream` ticked, with the engine time of its cycle.
+fn timed_items(stream: &Stream<Burst<WsItem>>) -> Arc<Mutex<Vec<(NanoTime, WsItem)>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    stream
+        .with_time()
+        .for_each(move |(time, burst): &(NanoTime, Burst<WsItem>)| {
+            let mut seen = sink.lock().expect("collector mutex poisoned");
+            seen.extend(burst.iter().map(|item| (*time, item.clone())));
+            Ok(())
+        });
+    seen
 }
 
-type TapLog = Arc<Mutex<Vec<(NanoTime, Tapped)>>>;
-
-fn recording_tap() -> (WsTap, TapLog) {
-    let log = TapLog::default();
-    let sink = log.clone();
-    let tap = WsTap::new(move |time, event| {
-        let text = |m: &WsMessage| m.as_text().unwrap_or_default().to_owned();
-        let event = match event {
-            WsTapEvent::Message(WsDirection::Inbound, m) => Tapped::In(text(m)),
-            WsTapEvent::Message(WsDirection::Outbound, m) => Tapped::Out(text(m)),
-            WsTapEvent::Status(s) => Tapped::Status(s),
-            _ => anyhow::bail!("unexpected tap event"),
-        };
-        sink.lock()
-            .expect("tap log mutex poisoned")
-            .push((time, event));
-        Ok(())
-    });
-    (tap, log)
-}
-
-/// The whole contract against a real socket: frames both ways and the drop
-/// between two sessions, in order, at the times the graph itself gives them.
 #[test]
-fn a_tap_sees_the_session_in_order_across_a_reconnect() -> anyhow::Result<()> {
-    let server = TestServer::start(Behaviour::EchoOnceThenClose)?;
-    let (tap, log) = recording_tap();
+fn ws_items_carries_frames_and_transitions_in_the_order_they_happened() -> anyhow::Result<()> {
+    let server = TestServer::start(Behaviour::SendThenClose(vec!["a".into(), "b".into()]))?;
 
     let g = GraphBuilder::new();
-    let connection = ws_connect_tapped(
+    let (items, _sender) = ws_items(
         &g,
         RunMode::RealTime,
         WsConfig::new(server.url()).backoff(quick_backoff(None)),
-        tap,
     )?;
-    // Greet the server on every connect; it echoes the greeting and hangs up.
-    let outbound = connection
-        .status
-        .filter_value(|s| *s == WsStatus::Connected)
-        .map(|_| WsMessage::from("hello"));
-    outbound.ws_send_tapped(&connection.sender);
-    let received = collector(&connection.messages.with_time());
-    let sent = collector(&outbound.with_time());
-    let statuses = collector(&connection.status.with_time());
-
+    let seen = timed_items(&items);
     g.build()
         .run(RunMode::RealTime, RunFor::Duration(RUN_FOR))?;
 
-    let log = log.lock().expect("tap log mutex poisoned").clone();
-    let one_session = [
-        Tapped::Status(WsStatus::Connected),
-        Tapped::Out("hello".into()),
-        Tapped::In("hello".into()),
-        Tapped::Status(WsStatus::Reconnecting { attempt: 1 }),
+    let seen: Vec<WsItem> = seen
+        .lock()
+        .expect("collector mutex poisoned")
+        .iter()
+        .map(|(_, item)| item.clone())
+        .collect();
+    let text = |s: &str| WsItem::Message(WsMessage::Text(s.to_owned()));
+    let first_connection = [
+        WsItem::Status(WsStatus::Connected),
+        text("a"),
+        text("b"),
+        WsItem::Status(WsStatus::Reconnecting { attempt: 1 }),
+        WsItem::Status(WsStatus::Connected),
+        text("a"),
     ];
     assert!(
-        log.len() > one_session.len() + 2,
-        "expected a second session after the drop, got {log:?}"
+        seen.starts_with(&first_connection),
+        "unexpected order: {seen:?}"
     );
-    for (i, (_, event)) in log.iter().enumerate() {
-        assert_eq!(
-            *event,
-            one_session[i % one_session.len()],
-            "event {i} is out of order in {log:?}"
-        );
-    }
-    assert!(
-        log.windows(2).all(|w| w[0].0 <= w[1].0),
-        "engine time never runs backwards: {log:?}"
-    );
-
-    // Same events, same cycles: the tap's times are the graph's.
-    let tapped = |want: fn(&Tapped) -> bool| -> Vec<NanoTime> {
-        log.iter()
-            .filter(|(_, e)| want(e))
-            .map(|(t, _)| *t)
-            .collect()
-    };
-    let received: Vec<NanoTime> = received
-        .lock()
-        .expect("collector mutex poisoned")
-        .iter()
-        .flat_map(|(t, burst)| burst.iter().map(move |_| *t))
-        .collect();
-    assert_eq!(tapped(|e| matches!(e, Tapped::In(_))), received);
-    let sent: Vec<NanoTime> = sent
-        .lock()
-        .expect("collector mutex poisoned")
-        .iter()
-        .map(|(t, _)| *t)
-        .collect();
-    assert_eq!(tapped(|e| matches!(e, Tapped::Out(_))), sent);
-    // `status` keeps the last transition of a cycle and the tap keeps them all,
-    // so the stream's times are a subset.
-    let status_times = tapped(|e| matches!(e, Tapped::Status(_)));
-    for (t, status) in statuses.lock().expect("collector mutex poisoned").iter() {
-        assert!(
-            status_times.contains(t),
-            "the tap missed {status:?} at {t:?}: {log:?}"
-        );
-    }
     Ok(())
 }
 
-/// With a redaction on, the secret reaches the peer and never the tap. The
-/// payloads `ws` sends on connecting do not reach the tap at all.
+/// The backtest of a live session: `ws_items` written with the `arrow` sink,
+/// read back with `arrow_read`, gives the same items at the same engine times,
+/// across a reconnect.
+#[cfg(feature = "arrow")]
 #[test]
-fn a_redacted_tap_never_sees_the_secret() -> anyhow::Result<()> {
-    let server = TestServer::start(Behaviour::Echo)?;
-    let (tap, log) = recording_tap();
-    let tap = tap.redact(|_, message| match message.as_text() {
-        Some(t) if t.contains("hunter2") => WsRedaction::Replace("[redacted]".into()),
-        _ => WsRedaction::Keep,
-    });
+fn a_captured_session_replays_as_it_ran() -> anyhow::Result<()> {
+    use serde::{Deserialize, Serialize};
+    use wingfoil::adapters::arrow::{ArrowSinkOps, arrow_read};
+    use wingfoil::adapters::ws::WsItemOps;
+
+    /// An item as a flat row: `frame`, or the status, in `kind`.
+    #[derive(Clone, Default, Serialize, Deserialize)]
+    struct Row {
+        kind: String,
+        attempt: u32,
+        text: String,
+    }
+
+    /// The row read back, naming the sink's `time` column.
+    #[derive(Clone, Default, Deserialize)]
+    struct Captured {
+        time: i64,
+        kind: String,
+        attempt: u32,
+        text: String,
+    }
+
+    fn row(item: &WsItem) -> Row {
+        let (kind, attempt, text) = match item {
+            WsItem::Message(message) => ("frame", 0, message.as_text().unwrap_or_default()),
+            WsItem::Status(WsStatus::Connected) => ("connected", 0, ""),
+            WsItem::Status(WsStatus::Reconnecting { attempt }) => ("reconnecting", *attempt, ""),
+            WsItem::Status(WsStatus::Failed) => ("failed", 0, ""),
+            WsItem::Status(_) => ("disconnected", 0, ""),
+        };
+        Row {
+            kind: kind.to_owned(),
+            attempt,
+            text: text.to_owned(),
+        }
+    }
+
+    fn item(row: &Captured) -> WsItem {
+        match row.kind.as_str() {
+            "frame" => WsItem::Message(WsMessage::Text(row.text.clone())),
+            "connected" => WsItem::Status(WsStatus::Connected),
+            "reconnecting" => WsItem::Status(WsStatus::Reconnecting {
+                attempt: row.attempt,
+            }),
+            "failed" => WsItem::Status(WsStatus::Failed),
+            _ => WsItem::Status(WsStatus::Disconnected),
+        }
+    }
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "wf_ws_capture_{}_{}.arrows",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let server = TestServer::start(Behaviour::SendThenClose(vec!["a".into(), "b".into()]))?;
 
     let g = GraphBuilder::new();
-    let connection = ws_connect_tapped(
-        &g,
-        RunMode::RealTime,
-        WsConfig::new(server.url())
-            .subscribe("subscribe")
-            .backoff(quick_backoff(None)),
-        tap,
-    )?;
-    connection
-        .status
-        .filter_value(|s| *s == WsStatus::Connected)
-        .map(|_| WsMessage::from("login hunter2"))
-        .ws_send_tapped(&connection.sender);
-
-    g.build()
-        .run(RunMode::RealTime, RunFor::Duration(RUN_FOR))?;
-
-    assert_eq!(
-        server.received(),
-        vec!["subscribe", "login hunter2"],
-        "the peer still gets the real frames"
-    );
-    let events: Vec<Tapped> = log
-        .lock()
-        .expect("tap log mutex poisoned")
-        .iter()
-        .map(|(_, e)| e.clone())
-        .collect();
-    // The echoes of both frames; "subscribe" went out unseen, as documented.
-    // Its echo can beat or trail the login, which `ws` sends in parallel.
-    let position = |e: &Tapped| events.iter().position(|x| x == e);
-    assert_eq!(events.first(), Some(&Tapped::Status(WsStatus::Connected)));
-    assert_eq!(events.len(), 4, "got {events:?}");
-    assert!(position(&Tapped::In("subscribe".into())).is_some());
-    let out = position(&Tapped::Out("[redacted]".into()));
-    let echo = position(&Tapped::In("[redacted]".into()));
-    assert!(out.is_some() && out < echo, "got {events:?}");
-    Ok(())
-}
-
-#[test]
-fn a_failing_tap_aborts_the_run() -> anyhow::Result<()> {
-    let server = TestServer::start(Behaviour::Send(vec!["tick".into()]))?;
-    let g = GraphBuilder::new();
-    let _connection = ws_connect_tapped(
+    let (items, _sender) = ws_items(
         &g,
         RunMode::RealTime,
         WsConfig::new(server.url()).backoff(quick_backoff(None)),
-        WsTap::new(|_, event| match event {
-            WsTapEvent::Message(..) => anyhow::bail!("disk full"),
-            _ => Ok(()),
-        }),
     )?;
-    let err = g
-        .build()
-        .run(RunMode::RealTime, RunFor::Duration(RUN_FOR))
-        .expect_err("a failing tap aborts the run");
-    let message = format!("{err:#}");
+    let _capture = items
+        .map(|burst| burst.iter().map(row).collect::<Burst<Row>>())
+        .arrow_write(&path)?;
+    let live = timed_items(&items);
+    g.build()
+        .run(RunMode::RealTime, RunFor::Duration(RUN_FOR))?;
+
+    let g = GraphBuilder::new();
+    let items = arrow_read(&g, &path, |row: &Captured| NanoTime::new(row.time as u64))?
+        .map(|burst| burst.iter().map(item).collect::<Burst<WsItem>>());
+    let replayed = timed_items(&items);
+    // The two halves a graph is wired to split off a replay as they do a socket.
+    let frames = collector(&items.ws_messages());
+    g.build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)?;
+    let _ = std::fs::remove_file(&path);
+
+    let live = live.lock().expect("collector mutex poisoned").clone();
+    let replayed = replayed.lock().expect("collector mutex poisoned").clone();
     assert!(
-        message.contains("the tap failed on an inbound frame") && message.contains("disk full"),
-        "unexpected error: {message}"
+        live.iter()
+            .any(|(_, item)| matches!(item, WsItem::Status(WsStatus::Reconnecting { .. }))),
+        "the session should hold a reconnect: {live:?}"
     );
-    Ok(())
-}
-
-/// The tap is one extra node, and only when asked for: an untapped connection
-/// wires the graph it always did.
-#[test]
-fn an_untapped_connection_wires_no_tap() -> anyhow::Result<()> {
-    let url = "ws://127.0.0.1:1/stream";
-
-    let untapped = GraphBuilder::new();
-    let _connection = ws_connect(&untapped, RunMode::RealTime, url)?;
-    let labels = |g: &GraphBuilder| -> Vec<String> {
-        g.snapshot()
-            .nodes
-            .iter()
-            .map(|n| n.label.to_string())
-            .collect()
-    };
-    let before = labels(&untapped);
-    assert_eq!(
-        before,
-        ["channel", "backpressure", "WsMessagesOp", "WsStatusOp"]
-    );
-
-    let tapped = GraphBuilder::new();
-    let (tap, _log) = recording_tap();
-    let _connection = ws_connect_tapped(&tapped, RunMode::RealTime, url, tap)?;
-    assert_eq!(labels(&tapped).len(), before.len() + 1);
+    assert_eq!(live, replayed);
+    let frames = texts(&frames.lock().expect("collector mutex poisoned"));
+    assert!(frames.starts_with(&["a".to_owned(), "b".to_owned(), "a".to_owned()]));
     Ok(())
 }
