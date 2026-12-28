@@ -428,7 +428,7 @@ async = ["dep:tokio", "dep:futures", "tokio/sync"]
 csv = ["dep:csv", "dep:serde-aux", "async", "dep:async-stream"]
 # Apache Arrow IPC streaming-format replay source + file sink. Same lazy,
 # bounded `produce_async` replay as `csv` (so `async` + `async-stream`), reading
-# one record batch at a time; the sink stays synchronous and flushes every tick.
+# one record batch at a time; the sink stays synchronous and writes in batches.
 arrow = [
     "dep:arrow-array",
     "dep:arrow-schema",

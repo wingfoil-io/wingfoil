@@ -1,5 +1,5 @@
 //! Arrow IPC adapter: a serde-typed, lazy, bounded replay **source** and a
-//! flush-per-tick, crash-tolerant file **sink** with Hive-style time
+//! batching, crash-tolerant file **sink** with Hive-style time
 //! partitioning. Wingfoil-only — there is no legacy adapter to port tests from —
 //! so these pin the adapter's own contract: burst grouping and tick times on
 //! replay, wiring-time versus mid-stream errors, the written schema, that the
@@ -1349,7 +1349,7 @@ mod compressed {
     }
 
     /// The reader takes no option, the rows are the same, and a batch of many
-    /// repetitive rows shrinks several-fold. The per-tick default does not: the
+    /// repetitive rows shrinks several-fold. One batch per tick does not: the
     /// framing around a one-row batch outweighs the row.
     #[test]
     fn zstd_round_trips_and_shrinks_batched_text() {
@@ -1382,6 +1382,93 @@ mod compressed {
 // ---------------------------------------------------------------------------
 // Restarts
 // ---------------------------------------------------------------------------
+
+/// A flush interval too long to come up is "never", not an overflow: nothing is
+/// written early, and nothing wraps round into writing every tick.
+#[test]
+fn a_flush_interval_too_long_to_come_up_never_does() {
+    let path = tmp("never.arrows");
+    let options = ArrowWriteOptions {
+        flush_interval: Some(Duration::MAX),
+        ..Default::default()
+    };
+    let g = GraphBuilder::new();
+    let _sink = g
+        .ticker(Duration::from_secs(10))
+        .count()
+        .map(|&n| q(n, n as f64, n as i64))
+        .arrow_write_with_options(&path, options)
+        .unwrap();
+    g.build()
+        .run(RunMode::HistoricalFrom(NanoTime::new(1)), RunFor::Cycles(3))
+        .unwrap();
+    assert_eq!(batch_rows(&path), [3]);
+}
+
+/// A sink without `segments` writes one run. Run its graph again and the rows
+/// have nowhere to go; that is an error, not a run that returns `Ok` having
+/// written nothing.
+#[test]
+fn a_second_run_of_an_unsegmented_sink_is_an_error_not_lost_rows() {
+    let path = tmp("second_run.arrows");
+    let g = GraphBuilder::new();
+    let _sink = g
+        .ticker(Duration::from_nanos(1))
+        .count()
+        .map(|&n| q(n, n as f64, n as i64))
+        .arrow_write(&path)
+        .unwrap();
+    let mut runner = g.build();
+    runner
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(3))
+        .unwrap();
+    let again = runner.run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(3));
+    let message = format!("{:#}", again.unwrap_err());
+    assert!(message.contains("no open file"), "{message}");
+    assert_eq!(batch_rows(&path), [3]);
+}
+
+/// Segments under the default, batched, writes: rows pending when the sink
+/// moves to the next partition go into the file they belong to, each file is
+/// closed whole, and its last row is the last one in it.
+#[test]
+fn batched_segments_put_pending_rows_in_their_own_partition() {
+    const HOUR: u64 = 3_600_000_000_000;
+    const MS: u64 = 1_000_000;
+    let base = (OCT_2 / HOUR + 1) * HOUR;
+    let times = [
+        base - 3 * MS,
+        base - 2 * MS,
+        base - MS,
+        base,
+        base + MS,
+        base + HOUR + 5,
+    ];
+    let rows: Vec<Quote> = times.iter().map(|&t| q(t, 1.0, 1)).collect();
+    let root = tmp("batched_segments");
+    let options = ArrowWriteOptions {
+        segments: true,
+        ..Default::default()
+    };
+    record(&rows, |s| {
+        s.arrow_write_partitioned_with_options(&root, TimePartition::Hour, options.clone())
+    })
+    .unwrap();
+
+    let segments = arrow_segments(&root).unwrap();
+    let want: [&[u64]; 3] = [&times[..3], &times[3..5], &times[5..]];
+    assert_eq!(segments.len(), want.len());
+    for (segment, want) in segments.iter().zip(want) {
+        assert_eq!(batch_rows(&segment.path), [want.len()]);
+        assert_eq!(
+            segment.last_row,
+            want.last().map(|&t| NanoTime::new(t)),
+            "{segment:?}"
+        );
+        assert!(segment.closed.is_some(), "{segment:?}");
+    }
+    assert_eq!(replay(&root, ArrowReadOptions::default()), ticks_of(&rows));
+}
 
 fn segmented() -> ArrowWriteOptions {
     ArrowWriteOptions {

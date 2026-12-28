@@ -6,8 +6,8 @@ as one stream, each row at the graph time that wrote it.
 
 Parquet is the compact **archive and backtest** format: rows are buffered into
 compressed row groups (snappy by default) and each file's footer is written when
-the sink moves to the next partition or the run ends. For a capture that must be
-durable tick by tick, write [Arrow IPC](../arrow/) instead and compact it later —
+the sink moves to the next partition or the run ends. For a capture that must
+survive a crash, write [Arrow IPC](../arrow/) instead and compact it later —
 compaction is just a graph, `arrow_read(capture)` into
 `parquet_write_partitioned(archive, TimePartition::Day)`.
 
@@ -124,7 +124,7 @@ The first line is the OS temp directory, so it differs by platform.
 ## See also
 
 - [`arrow`](../arrow/) — the live-capture format on the same columnar core:
-  flushed every tick, readable while written.
+  written as it runs, readable while written.
 - [`csv`](../csv/) — the row-oriented, text cousin: same record types, same
   lazy replay machinery.
 - [`core/async`](../../core/async/) — the replay machinery underneath

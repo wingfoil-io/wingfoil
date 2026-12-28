@@ -14,7 +14,7 @@
 //! **This is the compact archive and backtest format.** A Parquet file is
 //! write-once: rows are buffered into row groups, compressed, and the footer
 //! that makes the file readable is written last. For a capture that must be
-//! durable tick by tick and readable while written, use the
+//! survive a crash and be readable while written, use the
 //! [`arrow`](crate::adapters::arrow) adapter; compacting a capture into Parquet
 //! is then just a graph:
 //!

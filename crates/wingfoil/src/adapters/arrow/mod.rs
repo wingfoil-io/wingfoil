@@ -228,7 +228,7 @@
 //! | Killed | What is left |
 //! |---|---|
 //! | before the first file's schema message is out | nothing usable; the file is skipped, and that run is not known to have happened |
-//! | with rows pending (the default) | all but the pending rows: under a second of them, and fewer than `batch_size` |
+//! | with rows pending (the default) | all but the pending rows: at most `flush_interval` of them (a second), and fewer than `batch_size` |
 //! | between ticks, with `flush_every_tick` | every row |
 //! | during a write | every batch before it; the one being written is dropped on read |
 //! | while finishing | every row; if the marker was not out, the segment reads as cut off |
@@ -368,6 +368,11 @@ pub struct ArrowWriteOptions {
     /// file: overdue rows are written when the next tick finds them, or at
     /// teardown, and the files come out the same on every run. Not used with
     /// [`flush_every_tick`](Self::flush_every_tick).
+    ///
+    /// That wake-up is a cycle of the graph like any other. A real-time run
+    /// counted in cycles (`RunFor::Cycles`) spends one on it, and a run that
+    /// would otherwise end with nothing left to do lasts until the pending rows
+    /// are written. `None` or `flush_every_tick` gives neither.
     pub flush_interval: Option<Duration>,
     /// Name of the leading graph-time column, a nanosecond `Timestamp` with no
     /// time zone; `None` writes `T`'s columns only. Default `Some("time")`,
@@ -497,8 +502,8 @@ fn open_stream(
         Err(e) => {
             let cut_short = skip_headerless
                 && !complete
-                && ends_inside_header(path)?
-                && !whole_message_after(path, 0)?;
+                && ends_inside_header(path, len)?
+                && !whole_message_after(path, 0, len)?;
             if !cut_short {
                 return Err(anyhow::Error::new(e).context(format!(
                     "arrow_read: failed to read the Arrow IPC stream header of {display}"
@@ -523,11 +528,14 @@ fn open_stream(
 /// Whether a file is the start of an Arrow IPC stream and nothing more: empty,
 /// or cut off within the first message (a continuation marker, a length, and
 /// that many bytes).
-fn ends_inside_header(path: &Path) -> Result<bool> {
+///
+/// Judged on the file's first `file_len` bytes, its length when the failed read
+/// opened it, and not on what it holds now: a recorder that is still running
+/// may have finished the header since, and that is no damage.
+fn ends_inside_header(path: &Path, file_len: u64) -> Result<bool> {
     const MARKER: [u8; 4] = [0xff; 4];
     let context = || format!("arrow_read: failed to read {}", path.display());
-    let file = File::open(path).with_context(context)?;
-    let file_len = file.metadata().with_context(context)?.len();
+    let file = File::open(path).with_context(context)?.take(file_len);
     let mut head = Vec::new();
     file.take(8).read_to_end(&mut head).with_context(context)?;
     let marker = &head[..head.len().min(4)];
@@ -541,7 +549,7 @@ fn ends_inside_header(path: &Path) -> Result<bool> {
 }
 
 /// Whether a whole record-batch message sits somewhere after the message that
-/// starts at `from`.
+/// starts at `from`, within the file's first `upto` bytes.
 ///
 /// This is what tells a damaged length from a file cut short. Both make a
 /// message claim more bytes than the file has, and a read of it runs into the
@@ -553,13 +561,19 @@ fn ends_inside_header(path: &Path) -> Result<bool> {
 /// and the body the flatbuffer declares, all on an 8-byte boundary. A candidate
 /// counts only if its flatbuffer verifies and its body fits in the file, which
 /// row data does not do by accident. Only run when a read has already failed.
-fn whole_message_after(path: &Path, from: u64) -> Result<bool> {
+///
+/// `upto` is as far as the failed read saw. The file may be longer by now: a
+/// recorder that is still running finishes the batch the read ran out in and
+/// writes the next, and scanning those would call a healthy capture damaged.
+fn whole_message_after(path: &Path, from: u64, upto: u64) -> Result<bool> {
     let context = || format!("arrow_read: failed to read {}", path.display());
     let mut file = File::open(path).with_context(context)?;
-    file.seek(SeekFrom::Start(from.saturating_add(8)))
-        .with_context(context)?;
+    let begin = from.saturating_add(8);
+    file.seek(SeekFrom::Start(begin)).with_context(context)?;
     let mut rest = Vec::new();
-    file.read_to_end(&mut rest).with_context(context)?;
+    file.take(upto.saturating_sub(begin))
+        .read_to_end(&mut rest)
+        .with_context(context)?;
     let mut at = 0;
     while at + 8 <= rest.len() {
         if is_whole_message(&rest[at..]) {
@@ -695,7 +709,8 @@ impl Iterator for IpcBatches {
                          closed whole: {e}"
                     ));
                 }
-                match whole_message_after(&self.path, start) {
+                let seen = reader.get_ref().get_ref().read;
+                match whole_message_after(&self.path, start, seen) {
                     Ok(false) => {}
                     Ok(true) => {
                         return damaged(format!(

@@ -7,9 +7,8 @@ as one stream, each row at the graph time that wrote it.
 Arrow IPC is the **live-capture** format: the sink writes rows to the OS as
 self-contained record batches, at least once a second, so a file is readable
 while it is still being written and a crash loses at most the second in flight.
-The
-partitioned layout is the one Hive, Spark, DuckDB, pyarrow and pandas discover
-natively.
+The partitioned layout is the one Hive, Spark, DuckDB, pyarrow and pandas
+discover natively.
 
 ## Run
 

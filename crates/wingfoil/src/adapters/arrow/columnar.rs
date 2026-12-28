@@ -630,7 +630,13 @@ where
     /// (SinkConfig::flush_interval); `None` if nothing is pending or there is no
     /// such bound.
     fn due(&self) -> Option<NanoTime> {
-        Some(self.pending_since? + self.flush_interval?)
+        let (since, interval) = (
+            u64::from(self.pending_since?),
+            u64::from(self.flush_interval?),
+        );
+        // Saturating: an interval too long to ever come up means "never",
+        // which `NanoTime::MAX` is and a wrapped sum is not.
+        Some(NanoTime::new(since.saturating_add(interval)))
     }
 
     /// Write the pending rows if the oldest has waited long enough at `now`.
@@ -682,7 +688,8 @@ where
                 return Ok(());
             }
             anyhow::bail!(
-                "{adapter}: {} pending rows but no open file (an earlier error closed it)",
+                "{adapter}: {} pending rows but no open file (an earlier error closed it, or an \
+                 earlier run of this graph finished it: without `segments` a sink writes one run)",
                 self.batch.pending()
             );
         };
@@ -697,7 +704,10 @@ where
     /// Write what is pending and finish the open file, if any. Idempotent.
     fn close_file(&mut self) -> Result<()> {
         if self.open.is_none() {
-            return Ok(());
+            // Rows with nowhere to go: the file was finished by an earlier run
+            // of this graph, or closed by an error. Say so; they are not on
+            // disk and nothing else will report it.
+            return self.write_pending();
         }
         let pending = self.write_pending();
         let file = self
