@@ -24,6 +24,8 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -42,6 +44,8 @@ use wingfoil::NanoTime;
 use crate::Burst;
 use crate::async_source::{RunParams, produce_async};
 use crate::fluent::{GraphBuilder, Stream, StreamOps};
+use crate::interp::StopHandle;
+use crate::op::{Activation, Tick};
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -293,9 +297,9 @@ pub(crate) trait BatchFileWriter: Sized {
     /// [`create`](Self::create) (a partitioned sink creates many files).
     type Options: 'static;
 
-    /// Create (truncating) `path` and write whatever header the format puts
-    /// before the first batch.
-    fn create(path: &Path, schema: &SchemaRef, options: &Self::Options) -> Result<Self>;
+    /// Take over `file`, new and empty, and write whatever header the format
+    /// puts before the first batch.
+    fn create(file: File, schema: &SchemaRef, options: &Self::Options) -> Result<Self>;
 
     /// Append one batch. Whether it reaches the OS now (Arrow IPC: yes, so the
     /// file is tailable) or is buffered into a larger unit (Parquet row
@@ -328,6 +332,9 @@ pub(crate) struct SinkConfig {
     /// Hand the pending rows to the writer at the end of every tick, rather
     /// than only when `batch_size` fills (and at teardown).
     pub(crate) flush_every_tick: bool,
+    /// Never open a file that exists: every run, and every partition it
+    /// reaches, writes a new numbered one beside it. See [`create_segment`].
+    pub(crate) segments: bool,
 }
 
 /// Wire a batch-file sink onto `stream`: `with_time` → `for_each` (batch and
@@ -336,8 +343,14 @@ pub(crate) struct SinkConfig {
 /// in an `Rc<RefCell<_>>` shared by the two closures: graph-thread-local, no
 /// lock.
 ///
+/// With [`segments`](SinkConfig::segments) the files belong to a *run* rather
+/// than to the graph: the first is created when the run starts and the last
+/// finished when it stops, so a graph that is built and never run leaves
+/// nothing behind.
+///
 /// Fails at wiring if `T`'s schema cannot be traced, the single file cannot be
-/// created, or a partitioned root cannot be created.
+/// created, or a partitioned root (or the directory a segmented file goes in)
+/// cannot be created.
 pub(crate) fn wire_batch_sink<T, W>(
     stream: &Stream<Burst<T>>,
     adapter: &'static str,
@@ -357,8 +370,17 @@ where
         open: None,
         router: None,
         flush_every_tick: config.flush_every_tick,
+        segments: config.segments,
     };
+    let mut single = None;
     match target {
+        SinkTarget::File(path) if config.segments => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("{adapter}: failed to create {}", dir.display()))?;
+            }
+            single = Some(path);
+        }
         SinkTarget::File(path) => sink.open_file(path)?,
         SinkTarget::Partitioned {
             root,
@@ -382,7 +404,28 @@ where
         .for_each(move |(time, burst): &(NanoTime, Burst<T>)| {
             per_tick.borrow_mut().on_tick(*time, burst)
         });
-    Ok(written.finally(move |_| state.borrow_mut().close_file()))
+    if !config.segments {
+        return Ok(written.finally(move |_| state.borrow_mut().close_file()));
+    }
+    let at_start = state.clone();
+    Ok(written.wire(move |b, h| {
+        // `stop` rather than `finally`: like it, this runs after an aborted run
+        // too, and it pairs with the `start` hook below on one node.
+        let run = b.register_op1_with_stop(
+            h,
+            "BatchSinkRun",
+            Activation::NONE,
+            (),
+            || (),
+            |_, _, _: &(), _| Ok(Tick::<()>::Quiet),
+            move |_, _, _| state.borrow_mut().end_run(),
+        );
+        b.compose_spawn_at_start(run.index(), move |_run_mode, _run_for, start| {
+            at_start.borrow_mut().begin_run(start, single.clone())?;
+            Ok(StopHandle::new(()))
+        });
+        run
+    }))
 }
 
 /// Routes rows to the partition file for their graph time.
@@ -412,6 +455,7 @@ struct BatchSink<T, W: BatchFileWriter> {
     /// `None` for a single-file sink.
     router: Option<Router>,
     flush_every_tick: bool,
+    segments: bool,
 }
 
 impl<T, W> BatchSink<T, W>
@@ -420,10 +464,35 @@ where
     W: BatchFileWriter,
 {
     fn open_file(&mut self, path: PathBuf) -> Result<()> {
-        let writer = W::create(&path, self.batch.schema(), &self.options)
+        let context = || format!("{}: failed to create {}", self.adapter, path.display());
+        let (path, file) = if self.segments {
+            create_segment(&path).with_context(context)?
+        } else {
+            let file = File::create(&path).with_context(context)?;
+            (path, file)
+        };
+        let writer = W::create(file, self.batch.schema(), &self.options)
             .with_context(|| format!("{}: failed to create {}", self.adapter, path.display()))?;
         self.open = Some(OpenFile { path, writer });
         Ok(())
+    }
+
+    /// Segmented sinks: open this run's first file — `single`, or the partition
+    /// the run starts in.
+    fn begin_run(&mut self, start: NanoTime, single: Option<PathBuf>) -> Result<()> {
+        match single {
+            Some(path) => self.open_file(path),
+            None => self.route(start),
+        }
+    }
+
+    /// Segmented sinks: finish this run's last file. The next run of the same
+    /// graph, if there is one, starts a new one.
+    fn end_run(&mut self) -> Result<()> {
+        if let Some(router) = &mut self.router {
+            router.current = None;
+        }
+        self.close_file()
     }
 
     fn on_tick(&mut self, time: NanoTime, burst: &Burst<T>) -> Result<()> {
@@ -514,6 +583,45 @@ where
             || "<no open file>".to_owned(),
             |f| f.path.display().to_string(),
         )
+    }
+}
+
+/// Create the next segment of `path`: `dir/data.arrows` becomes
+/// `dir/data.000001.arrows`, or one past the highest number already there.
+///
+/// The number is only a starting guess. What makes the file ours is
+/// `create_new`, which the filesystem refuses if the name exists, so any number
+/// of processes can write to one directory without a lock: the loser of a race
+/// for a name takes the next. Zero-padded, so name order is creation order.
+fn create_segment(path: &Path) -> Result<(PathBuf, File)> {
+    let name = |part: Option<&std::ffi::OsStr>| part.and_then(|p| p.to_str()).map(str::to_owned);
+    let stem = name(path.file_stem())
+        .with_context(|| format!("{} does not name a UTF-8 file", path.display()))?;
+    let suffix = name(path.extension()).map_or_else(String::new, |e| format!(".{e}"));
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+
+    let prefix = format!("{stem}.");
+    let mut last = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let taken = entry?.file_name();
+        let number = taken
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|n| n.strip_suffix(&suffix))
+            .and_then(|n| n.parse::<u64>().ok());
+        last = last.max(number.unwrap_or(0));
+    }
+    loop {
+        last += 1;
+        let path = dir.join(format!("{prefix}{last:06}{suffix}"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 

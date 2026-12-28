@@ -47,7 +47,7 @@ lz4 is not offered (add `arrow-ipc/lz4` and a variant when someone needs it).
 | `ArrowSinkOps::arrow_write_with_options(path, ArrowWriteOptions)` | sink trait (required) | |
 | `ArrowSinkOps::arrow_write_partitioned(root, TimePartition)` | sink trait (provided) | |
 | `ArrowSinkOps::arrow_write_partitioned_with_options(root, TimePartition, ArrowWriteOptions)` | sink trait (required) | |
-| `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` true, `time_column` `Some("time")`, `file_name` `data.arrows`, `compression` `Uncompressed` |
+| `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` true, `time_column` `Some("time")`, `file_name` `data.arrows`, `compression` `Uncompressed`, `segments` false |
 | `ArrowCompression` | enum | `Uncompressed`, and `Zstd` under `arrow-zstd` |
 | `TimePartition` | enum | `Year` / `Month` / `Day` / `Hour`, UTC, defined in `columnar.rs` and re-exported |
 
@@ -92,7 +92,18 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   a probe builder first; a failure never touches the real one. Pinned by
   `unserializable_record_keeps_earlier_rows`.
 - **One open file in a partitioned sink**, switched when the UTC partition key
-  changes (graph time is monotonic). Partition files are truncated if they exist.
+  changes (graph time is monotonic). Files are truncated if they exist, unless
+  `segments` is set; pinned by `a_restart_truncates_by_default`.
+- **`segments` never opens an existing file.** `create_segment` picks the next
+  number and relies on `create_new` for exclusivity, so concurrent recorders
+  need no lock file (a lock would have to be recovered after every hard kill,
+  the very case this is for). Segments belong to a *run*: the first is opened by
+  a `start` hook and the last closed by a `stop` hook, not at wiring and
+  `finally` like a truncating sink. `segments` is core config
+  (`SinkConfig`), so `parquet` could offer it; it does not, because a killed
+  Parquet file has no footer and cannot be read at all.
+- **A file cut inside its header is skipped in a directory read**, an error when
+  named directly (`open_stream`'s `skip_headerless`).
 - **A decode error can pre-empt the last good group.** The historical receiver
   reads one group ahead to close a same-time group, so an error arriving as
   that look-ahead aborts before the group before it is delivered. That is the

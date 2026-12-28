@@ -1190,3 +1190,234 @@ mod compressed {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Restarts
+// ---------------------------------------------------------------------------
+
+fn segmented() -> ArrowWriteOptions {
+    ArrowWriteOptions {
+        segments: true,
+        ..Default::default()
+    }
+}
+
+/// One run of a recorder: `rows`, each at its own `ts`, into `sink`. The run
+/// starts at the first row.
+fn record(
+    rows: &[Quote],
+    sink: impl Fn(&Stream<Burst<Quote>>) -> anyhow::Result<Stream<()>>,
+) -> anyhow::Result<()> {
+    let g = GraphBuilder::new();
+    let rows: Vec<_> = rows.iter().map(|r| (r.clone(), quote_time(r))).collect();
+    let start = rows[0].1;
+    let _sink = sink(&g.replay(rows))?;
+    g.build()
+        .run(RunMode::HistoricalFrom(start), RunFor::Forever)
+}
+
+fn ticks_of(rows: &[Quote]) -> Ticks {
+    rows.iter()
+        .map(|r| (quote_time(r), vec![r.clone()]))
+        .collect()
+}
+
+/// What the default does to a restarted capture, pinned because it is the
+/// reason `segments` exists: the second run destroys the first's rows — all of
+/// them for a single file, and those of the partition it restarts in.
+#[test]
+fn a_restart_truncates_by_default() {
+    let (before, after) = (q(OCT_2, 1.0, 1), q(OCT_2 + 60, 2.0, 2));
+
+    let path = tmp("truncated.arrows");
+    for row in [&before, &after] {
+        record(std::slice::from_ref(row), |s| s.arrow_write(&path)).unwrap();
+    }
+    assert_eq!(
+        replay(&path, ArrowReadOptions::default()),
+        ticks_of(std::slice::from_ref(&after))
+    );
+
+    let root = tmp("truncated_root");
+    for row in [&before, &after] {
+        record(std::slice::from_ref(row), |s| {
+            s.arrow_write_partitioned(&root, TimePartition::Hour)
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        replay(&root, ArrowReadOptions::default()),
+        ticks_of(&[after])
+    );
+}
+
+#[test]
+fn a_segmented_file_survives_restarts() {
+    let dir = tmp("segments");
+    let rows = [
+        q(100, 1.0, 1),
+        q(200, 2.0, 2),
+        q(300, 3.0, 3),
+        q(400, 4.0, 4),
+    ];
+    for run in [&rows[..2], &rows[2..3], &rows[3..]] {
+        record(run, |s| {
+            s.arrow_write_with_options(dir.join("feed.arrows"), segmented())
+        })
+        .unwrap();
+    }
+    let files = arrows_in(&dir);
+    assert_eq!(
+        files,
+        [
+            "feed.000001.arrows",
+            "feed.000002.arrows",
+            "feed.000003.arrows"
+        ]
+    );
+    assert_eq!(replay(&dir, ArrowReadOptions::default()), ticks_of(&rows));
+}
+
+/// `tree`, less anything that is not a capture file.
+fn arrows_in(root: &Path) -> Vec<String> {
+    let mut files = tree(root);
+    files.retain(|f| f.ends_with(".arrows"));
+    files
+}
+
+/// Each partition numbers its own segments: the hour the restart falls in gets
+/// a second file, the hours either side one each.
+#[test]
+fn a_segmented_partitioned_capture_survives_a_restart() {
+    let root = tmp("segments_root");
+    let rows = [
+        q(OCT_2, 1.0, 1),
+        q(OCT_2 + HOUR, 2.0, 2),
+        q(OCT_2 + HOUR + 60, 3.0, 3),
+        q(OCT_2 + 2 * HOUR, 4.0, 4),
+    ];
+    for run in [&rows[..2], &rows[2..]] {
+        record(run, |s| {
+            s.arrow_write_partitioned_with_options(&root, TimePartition::Hour, segmented())
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        arrows_in(&root),
+        [
+            "year=2026/month=10/day=02/hour=00/data.000001.arrows",
+            "year=2026/month=10/day=02/hour=01/data.000001.arrows",
+            "year=2026/month=10/day=02/hour=01/data.000002.arrows",
+            "year=2026/month=10/day=02/hour=02/data.000001.arrows",
+        ]
+    );
+    assert_eq!(replay(&root, ArrowReadOptions::default()), ticks_of(&rows));
+}
+
+/// Segments belong to runs: building a graph creates none, and running one
+/// graph twice creates two.
+#[test]
+fn a_segment_is_created_per_run_not_per_graph() {
+    let dir = tmp("per_run");
+    let g = GraphBuilder::new();
+    let _sink = g
+        .ticker(Duration::from_nanos(10))
+        .count()
+        .map(|&n| q(n, 0.0, 0))
+        .arrow_write_with_options(dir.join("feed.arrows"), segmented())
+        .unwrap();
+    let mut runner = g.build();
+    assert!(tree(&dir).is_empty());
+    for start in [0, 1_000] {
+        runner
+            .run(
+                RunMode::HistoricalFrom(NanoTime::new(start)),
+                RunFor::Cycles(2),
+            )
+            .unwrap();
+    }
+    let times = |file: &str| -> Vec<i64> {
+        read_stamped(&dir.join(file))
+            .iter()
+            .map(|r| r.time)
+            .collect()
+    };
+    assert_eq!(times("feed.000001.arrows"), [0, 10]);
+    assert_eq!(times("feed.000002.arrows"), [1_000, 1_010]);
+}
+
+/// Recorders racing for one path take distinct names, and no row of any of
+/// them is lost or mixed into another's file.
+#[test]
+fn concurrent_recorders_never_share_a_segment() {
+    const RECORDERS: i64 = 8;
+    const ROWS: u64 = 50;
+    let dir = tmp("concurrent");
+    let start = std::sync::Barrier::new(RECORDERS as usize);
+    std::thread::scope(|scope| {
+        for id in 0..RECORDERS {
+            let (dir, start) = (&dir, &start);
+            scope.spawn(move || {
+                let rows: Vec<Quote> = (1..=ROWS).map(|t| q(t, 0.0, id)).collect();
+                start.wait();
+                record(&rows, |s| {
+                    s.arrow_write_with_options(dir.join("feed.arrows"), segmented())
+                })
+                .unwrap();
+            });
+        }
+    });
+    let files = arrows_in(&dir);
+    assert_eq!(files.len(), RECORDERS as usize);
+    let mut seen: Vec<i64> = files
+        .iter()
+        .map(|file| {
+            let rows = read_stamped(&dir.join(file));
+            let id = rows[0].qty;
+            let expected: Vec<(u64, i64)> = (1..=ROWS).map(|t| (t, id)).collect();
+            assert_eq!(
+                rows.iter().map(|r| (r.ts, r.qty)).collect::<Vec<_>>(),
+                expected,
+                "{file}"
+            );
+            id
+        })
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, (0..RECORDERS).collect::<Vec<_>>());
+}
+
+/// A writer killed before its schema message was out leaves a file no reader
+/// can open. In a directory it is skipped, so one unlucky start does not take
+/// the rest of the capture with it; named directly, it is an error.
+#[test]
+fn a_file_cut_inside_its_header_is_skipped_in_a_directory() {
+    let dir = tmp("headerless");
+    let row = q(100, 1.0, 1);
+    record(std::slice::from_ref(&row), |s| {
+        s.arrow_write_with_options(dir.join("feed.arrows"), segmented())
+    })
+    .unwrap();
+    let whole = std::fs::read(dir.join("feed.000001.arrows")).unwrap();
+    let cut = dir.join("feed.000002.arrows");
+    for len in [0, 2, 4, 6, 8, 100] {
+        std::fs::write(&cut, &whole[..len]).unwrap();
+        assert_eq!(
+            replay(&dir, ArrowReadOptions::default()),
+            ticks_of(std::slice::from_ref(&row)),
+            "cut at {len}"
+        );
+        let err = wiring_error(
+            arrow_read(&GraphBuilder::new(), &cut, quote_time),
+            "no schema message",
+        );
+        assert!(err.contains("failed to read the Arrow IPC stream header"));
+    }
+    // Something else entirely, under this extension, is not a short capture.
+    std::fs::write(&cut, "time,px\n1,2.0\n").unwrap();
+    let err = wiring_error(
+        arrow_read(&GraphBuilder::new(), &dir, quote_time),
+        "not an IPC stream",
+    );
+    assert!(err.contains("failed to read the Arrow IPC stream header"));
+}
