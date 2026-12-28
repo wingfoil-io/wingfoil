@@ -1151,6 +1151,79 @@ fn a_corrupt_batch_with_bytes_after_it_is_still_an_error() {
     );
 }
 
+/// Where each message of a stream file starts: a continuation marker on an
+/// 8-byte boundary. The first is the schema, the rest are batches and, last,
+/// the end-of-stream marker.
+fn message_starts(bytes: &[u8]) -> Vec<usize> {
+    (0..bytes.len().saturating_sub(7))
+        .step_by(8)
+        .filter(|&i| bytes[i..i + 4] == [0xff; 4])
+        .collect()
+}
+
+fn run_error(path: &Path) -> String {
+    let g = GraphBuilder::new();
+    let _rows = arrow_read(&g, path, |l: &StampedLine| NanoTime::new(l.time as u64)).unwrap();
+    let err = g
+        .build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)
+        .expect_err("a damaged file does not replay");
+    format!("{err:#}")
+}
+
+/// A damaged length makes a batch claim bytes the file does not have, which is
+/// also what a killed writer leaves. The batches after it are what tell them
+/// apart: they are there, so nothing was cut short and the replay fails rather
+/// than ending at the damage with the rest dropped.
+#[test]
+fn a_damaged_length_with_batches_after_it_is_an_error_not_a_short_file() {
+    for (name, offset) in [("metadata", 6), ("body", 0)] {
+        let path = tmp("damaged_length.arrows");
+        write_lines(&path, 5, ArrowWriteOptions::default());
+        let mut bytes = std::fs::read(&path).unwrap();
+        let second_batch = message_starts(&bytes)[2];
+        if name == "metadata" {
+            // The message's own length: 4 bytes after the marker.
+            bytes[second_batch + offset] |= 0x40;
+        } else {
+            // The body length inside the flatbuffer: found as the batch's real
+            // body length, and doubled.
+            let third_batch = message_starts(&bytes)[3];
+            let meta = u32::from_le_bytes(
+                bytes[second_batch + 4..second_batch + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let body = (third_batch - second_batch - 8 - meta as usize) as u64;
+            let at = (second_batch + 8..third_batch - 8)
+                .find(|&i| bytes[i..i + 8] == body.to_le_bytes())
+                .expect("the body length is in the message");
+            bytes[at..at + 8].copy_from_slice(&(body * 1000).to_le_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let msg = run_error(&path);
+        assert!(
+            msg.contains("claims more bytes than the file has"),
+            "{name}: {msg}"
+        );
+    }
+}
+
+/// A tail overwritten with zeros reads as an end-of-stream marker with the file
+/// carrying on after it. The rows that were there are gone, and the replay says
+/// so.
+#[test]
+fn a_zeroed_tail_is_an_error_not_an_early_end() {
+    let path = tmp("zeroed_tail.arrows");
+    write_lines(&path, 5, ArrowWriteOptions::default());
+    let mut bytes = std::fs::read(&path).unwrap();
+    let fourth_batch = message_starts(&bytes)[4];
+    bytes[fourth_batch..].fill(0);
+    std::fs::write(&path, &bytes).unwrap();
+    let msg = run_error(&path);
+    assert!(msg.contains("bytes after it"), "{msg}");
+}
+
 #[cfg(feature = "arrow-zstd")]
 mod compressed {
     use super::*;
@@ -1588,6 +1661,32 @@ fn a_closed_segment_that_lost_its_tail_is_not_believed() {
     let segment = arrow_segments(&root).unwrap().remove(0);
     assert_eq!(segment.closed, None);
     assert_eq!(segment.last_row, Some(NanoTime::new(OCT_2 + 10)));
+}
+
+/// A closed segment is a whole file, so nothing in it is excused as a killed
+/// writer. Damage to its last batch's length would read as a batch cut short in
+/// a file nothing vouched for; here the marker vouches, and the replay fails
+/// rather than drop the row and report a clean stop.
+#[test]
+fn damage_in_a_closed_segment_is_an_error_not_a_clean_stop() {
+    let root = tmp("damaged_closed");
+    let rows = [q(OCT_2 + 10, 1.0, 1), q(OCT_2 + 20, 2.0, 2)];
+    record_between(&root, OCT_2, &rows, OCT_2 + 30);
+    let segment = arrow_segments(&root).unwrap().remove(0);
+    let mut bytes = std::fs::read(&segment.path).unwrap();
+    let last_batch = message_starts(&bytes)[2];
+    bytes[last_batch + 6] |= 0x40;
+    std::fs::write(&segment.path, &bytes).unwrap();
+    assert!(arrow_segments(&root).unwrap()[0].closed.is_some());
+
+    let g = GraphBuilder::new();
+    let _items = arrow_read_capture::<Quote>(&g, &root, ArrowReadOptions::default()).unwrap();
+    let err = g
+        .build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)
+        .expect_err("the last batch of a closed segment is damaged");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("closed whole"), "{msg}");
 }
 
 /// A run aborted by another node still shut the recorder down in order, so the

@@ -92,9 +92,14 @@ fn read_marker(segment: &Path) -> Option<Closed> {
         );
         return None;
     }
+    // A `last_row` that is there but does not parse is a marker not to believe.
+    let last_row = match text.lines().find(|line| line.starts_with("last_row=")) {
+        Some(_) => Some(field("last_row")?),
+        None => None,
+    };
     Some(Closed {
         end: NanoTime::new(end),
-        last_row: field("last_row").map(NanoTime::new),
+        last_row: last_row.map(NanoTime::new),
     })
 }
 
@@ -157,7 +162,8 @@ pub fn arrow_segments(path: impl AsRef<Path>) -> Result<Vec<ArrowSegment>> {
 }
 
 fn read_segment(path: &Path) -> Result<Option<ArrowSegment>> {
-    let Some(schema) = open_stream(path, true, None)?.schema() else {
+    let marker = read_marker(path);
+    let Some(schema) = open_stream(path, true, marker.is_some(), None)?.schema() else {
         return Ok(None);
     };
     let start = schema.metadata().get(START_KEY);
@@ -169,7 +175,7 @@ fn read_segment(path: &Path) -> Result<Option<ArrowSegment>> {
             path.display()
         );
     };
-    let (last_row, closed) = match read_marker(path) {
+    let (last_row, closed) = match marker {
         Some(marker) => (marker.last_row, Some(marker.end)),
         None => (scan_last_row(path, &schema, time_column)?, None),
     };
@@ -187,7 +193,7 @@ fn scan_last_row(path: &Path, schema: &Schema, time_column: &str) -> Result<Opti
     let context = || format!("arrow_segments: failed to read {}", path.display());
     let column = schema.index_of(time_column).with_context(context)?;
     let mut last = None;
-    for batch in open_stream(path, true, Some(vec![column]))? {
+    for batch in open_stream(path, true, false, Some(vec![column]))? {
         let batch = batch.with_context(context)?;
         let times = columnar::column_times(&batch, time_column).with_context(context)?;
         last = times.last().copied().or(last);
@@ -205,6 +211,7 @@ fn scan_last_row(path: &Path, schema: &Schema, time_column: &str) -> Result<Opti
 /// Silence between a [`Started`](Self::Started) and the next
 /// [`Stopped`](Self::Stopped) is a quiet feed. Silence between a `Stopped` and
 /// the next `Started` is not knowing: nobody was recording.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureItem<T> {
     /// A recorder is running from here. The first item of every capture.
@@ -277,6 +284,7 @@ impl<T> Default for CaptureItem<T> {
 ///                 CaptureItem::Started => println!("{time} recording"),
 ///                 CaptureItem::Row(reading) => println!("{time} {}", reading.value),
 ///                 CaptureItem::Stopped { clean } => println!("{time} stopped, clean: {clean}"),
+///                 _ => {}
 ///             }
 ///         }
 ///         Ok(())
@@ -305,13 +313,27 @@ where
     let Some(first) = segments.first() else {
         anyhow::bail!("{ADAPTER}: no readable segment under {}", path.display());
     };
+    if let Some(other) = segments.iter().find(|s| s.time_column != first.time_column) {
+        anyhow::bail!(
+            "{ADAPTER}: {} names its time column `{}` and {} names it `{}`; \
+             one capture has one time column",
+            first.path.display(),
+            first.time_column,
+            other.path.display(),
+            other.time_column
+        );
+    }
     let time = RowTime::<fn(&T) -> NanoTime>::Column(first.time_column.clone());
     let spans = spans(segments);
     produce_async(
         g,
         move |_p: RunParams| async move {
             Ok(async_stream::stream! {
-                let open = |path: &Path| open_stream(path, true, None);
+                // A segment its marker vouches for is read as a whole file: a
+                // batch cut short in one is damage, not a killed writer.
+                let open = |path: &Path| {
+                    open_stream(path, true, read_marker(path).is_some(), None)
+                };
                 for mut span in spans {
                     yield Ok((span.start, CaptureItem::Started));
                     let mut merge = Merge::empty();

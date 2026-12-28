@@ -773,8 +773,12 @@ because none can be added to a file afterwards.
    Do not trust a format's "crash-tolerant" label. Arrow IPC accepts end-of-file
    between messages and refuses it inside one, and our docs claimed otherwise
    until a test cut a file at **every byte** and read each prefix back. Write
-   that test. Tell a short file (a read ran into its end) from a corrupt one (it
-   did not), and keep the second an error.
+   that test. Tell a short file from a corrupt one and keep the second an
+   error. "A read ran into the end of the file" does **not** tell them apart:
+   a damaged length does that too, and treating it as a kill silently drops
+   every row after it. A killed writer wrote nothing after the message it died
+   in, so look for a whole message further on, and fuzz a file byte by byte
+   against the previous behaviour to find what the rule misses.
 3. *Can a reader tell a quiet source from an absent recorder?* Only if the writer
    says when it started and stopped. Record the stop somewhere atomic (temp file
    and rename), and let its absence mean "cut off".

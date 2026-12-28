@@ -175,6 +175,20 @@
 //! both there, and a replay delivers both.) Keep one capture to a directory,
 //! because a directory reads back as one stream.
 //!
+//! Three things to know before turning it on:
+//!
+//! - **Start in an empty directory.** A file written without `segments` beside
+//!   the numbered ones records nothing about when it ran, and
+//!   [`arrow_segments`] and [`arrow_read_capture`] refuse the directory. Move
+//!   the old file out, or read the lot with [`arrow_read`].
+//! - **[`arrow_read`] opens every file of a directory at once**, so a recorder
+//!   restarted hundreds of times into one unpartitioned directory can run it
+//!   out of file descriptors. Partition the capture, or replay it with
+//!   [`arrow_read_capture`], which holds open only the files that overlap.
+//! - **One capture has one time column.** Change
+//!   [`time_column`](ArrowWriteOptions::time_column) between runs and
+//!   [`arrow_read_capture`] refuses the capture at wiring.
+//!
 //! # Was the feed quiet, or was nobody recording?
 //!
 //! The rows alone cannot say. So a segment also records, on the clock of its
@@ -196,6 +210,19 @@
 //! so a gap after a kill is reported from that row and may be shorter than it
 //! looks. On a feed that can be silent for long, merge a slow `ticker` into the
 //! captured stream as a row of its own: every tick then bounds it.
+//!
+//! Three more limits, all from reading the clock the rows are on:
+//!
+//! - **A clock that steps back across a restart hides the gap.** The second
+//!   run's segment then starts before the first one's last row, which is what
+//!   two overlapping recorders look like, and the two read as one stretch.
+//! - **A capture listed while its recorder is rolling to the next partition can
+//!   look cleanly stopped.** The old file is closed a moment before the new one
+//!   exists. Replaying a live capture is a snapshot; list it again to be sure.
+//! - **[`arrow_read_capture`] replays from the capture's start.** Its first
+//!   item is `Started` at the first segment's start, so run it with
+//!   `RunMode::HistoricalFrom(t)` at or before that; a later `t` is an error
+//!   rather than a replay of part of the capture.
 //!
 //! ## After a hard kill
 //!
@@ -240,7 +267,7 @@ mod capture;
 pub(crate) mod columnar;
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -421,7 +448,7 @@ where
         g,
         "arrow_read",
         files,
-        move |path: &Path| open_stream(path, skip_headerless, None),
+        move |path: &Path| open_stream(path, skip_headerless, false, None),
         get_time,
         options.buffer_size,
     )
@@ -434,17 +461,30 @@ where
 /// found in a directory, where one unlucky start should not make every other
 /// file unreadable; a file named by the caller is an error. `projection` names
 /// the columns to decode, by index; `None` is all of them.
+///
+/// `complete` says the file is known to be whole — a segment whose marker
+/// vouches for its size. Nothing about such a file is excused as a writer
+/// killed part-way: a short header or a short batch is an error.
 fn open_stream(
     path: &Path,
     skip_headerless: bool,
+    complete: bool,
     projection: Option<Vec<usize>>,
 ) -> Result<IpcBatches> {
     let display = path.display();
     let file = File::open(path).with_context(|| format!("arrow_read: failed to open {display}"))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("arrow_read: failed to read {display}"))?
+        .len();
     let reader = match StreamReader::try_new_buffered(EofProbe::new(file), projection) {
         Ok(reader) => Some(reader),
         Err(e) => {
-            if !(skip_headerless && ends_inside_header(path)?) {
+            let cut_short = skip_headerless
+                && !complete
+                && ends_inside_header(path)?
+                && !whole_message_after(path, 0)?;
+            if !cut_short {
                 return Err(anyhow::Error::new(e).context(format!(
                     "arrow_read: failed to read the Arrow IPC stream header of {display}"
                 )));
@@ -459,6 +499,9 @@ fn open_stream(
     Ok(IpcBatches {
         path: path.to_path_buf(),
         reader,
+        len,
+        complete,
+        done: false,
     })
 }
 
@@ -482,10 +525,64 @@ fn ends_inside_header(path: &Path) -> Result<bool> {
     })
 }
 
-/// A file that remembers whether a read ran into its end — which is what tells a
-/// batch cut short by a crash from one that is corrupt.
+/// Whether a whole record-batch message sits somewhere after the message that
+/// starts at `from`.
+///
+/// This is what tells a damaged length from a file cut short. Both make a
+/// message claim more bytes than the file has, and a read of it runs into the
+/// end of the file either way. But a writer that was killed wrote nothing after
+/// the message it died in, so a whole message further on means the bytes are
+/// there and the length is wrong.
+///
+/// A message is a continuation marker, a length, that many bytes of flatbuffer
+/// and the body the flatbuffer declares, all on an 8-byte boundary. A candidate
+/// counts only if its flatbuffer verifies and its body fits in the file, which
+/// row data does not do by accident. Only run when a read has already failed.
+fn whole_message_after(path: &Path, from: u64) -> Result<bool> {
+    let context = || format!("arrow_read: failed to read {}", path.display());
+    let mut file = File::open(path).with_context(context)?;
+    file.seek(SeekFrom::Start(from.saturating_add(8)))
+        .with_context(context)?;
+    let mut rest = Vec::new();
+    file.read_to_end(&mut rest).with_context(context)?;
+    let mut at = 0;
+    while at + 8 <= rest.len() {
+        if is_whole_message(&rest[at..]) {
+            return Ok(true);
+        }
+        at += 8;
+    }
+    Ok(false)
+}
+
+/// Whether `bytes` begins with a whole record-batch or dictionary message.
+fn is_whole_message(bytes: &[u8]) -> bool {
+    let Some((head, rest)) = bytes.split_first_chunk::<8>() else {
+        return false;
+    };
+    if head[..4] != [0xff; 4] {
+        return false;
+    }
+    let meta_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    if meta_len == 0 || meta_len > rest.len() {
+        return false;
+    }
+    let Ok(message) = arrow_ipc::root_as_message(&rest[..meta_len]) else {
+        return false;
+    };
+    let is_batch = matches!(
+        message.header_type(),
+        arrow_ipc::MessageHeader::RecordBatch | arrow_ipc::MessageHeader::DictionaryBatch
+    );
+    let body = u64::try_from(message.bodyLength()).unwrap_or(u64::MAX);
+    is_batch && body <= (rest.len() - meta_len) as u64
+}
+
+/// A file that counts what is read from it and remembers whether a read ran
+/// into its end.
 struct EofProbe {
     file: File,
+    read: u64,
     hit_eof: bool,
 }
 
@@ -493,6 +590,7 @@ impl EofProbe {
     fn new(file: File) -> Self {
         Self {
             file,
+            read: 0,
             hit_eof: false,
         }
     }
@@ -501,6 +599,7 @@ impl EofProbe {
 impl Read for EofProbe {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.file.read(buf)?;
+        self.read += n as u64;
         self.hit_eof |= n == 0 && !buf.is_empty();
         Ok(n)
     }
@@ -511,12 +610,28 @@ impl Read for EofProbe {
 /// `arrow-ipc` takes end-of-file between two messages as end of stream, but
 /// end-of-file inside one is an error. A writer killed part-way through a batch
 /// leaves exactly that, and it is no reason to refuse the rows before it, so
-/// here it ends the stream too, with a warning. An error in a batch whose bytes
-/// are all present is still an error.
+/// here it ends the stream too, with a warning.
+///
+/// Damage is not that, and stays an error. Three things tell them apart:
+///
+/// - a batch that fails with all its bytes present is damaged;
+/// - a batch that runs past the end of the file is damaged if a whole message
+///   sits after it ([`whole_message_after`]), and if the file is known to be
+///   whole (`complete`);
+/// - a stream that ends before the file does — a zeroed tail reads as an
+///   end-of-stream marker — has lost what followed.
+///
+/// What cannot be told apart is damage to the length of the *last* batch of a
+/// file nothing vouches for: that reads as a batch cut short.
 struct IpcBatches {
     path: PathBuf,
     /// `None` for a file that ends before its schema message does.
     reader: Option<StreamReader<BufReader<EofProbe>>>,
+    /// The file's length when it was opened.
+    len: u64,
+    /// The file is known to be whole; see [`open_stream`].
+    complete: bool,
+    done: bool,
 }
 
 impl IpcBatches {
@@ -526,21 +641,62 @@ impl IpcBatches {
     }
 }
 
+/// How far into the file the reader has consumed.
+fn consumed(reader: &StreamReader<BufReader<EofProbe>>) -> u64 {
+    let buffered = reader.get_ref();
+    buffered.get_ref().read - buffered.buffer().len() as u64
+}
+
 impl Iterator for IpcBatches {
     type Item = std::result::Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         let reader = self.reader.as_mut()?;
-        match reader.next()? {
-            Err(e) if reader.get_ref().get_ref().hit_eof => {
+        let display = self.path.display();
+        let start = consumed(reader);
+        let damaged = |why: String| Some(Err(ArrowError::IpcError(why)));
+        match reader.next() {
+            Some(Ok(batch)) => Some(Ok(batch)),
+            None => {
+                self.done = true;
+                let end = consumed(reader);
+                if end < self.len {
+                    return damaged(format!(
+                        "the stream ends at byte {end} of {}, with {} bytes after it",
+                        self.len,
+                        self.len - end
+                    ));
+                }
+                None
+            }
+            Some(Err(e)) if reader.get_ref().get_ref().hit_eof => {
+                self.done = true;
+                if self.complete {
+                    return damaged(format!(
+                        "a record batch at byte {start} runs past the end of a file that was \
+                         closed whole: {e}"
+                    ));
+                }
+                match whole_message_after(&self.path, start) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return damaged(format!(
+                            "a record batch at byte {start} claims more bytes than the file \
+                             has, and there are whole batches after it: {e}"
+                        ));
+                    }
+                    Err(scan) => return damaged(format!("{scan:#}: {e}")),
+                }
                 log::warn!(
-                    "arrow_read: {} ends part-way through a record batch, which is dropped \
-                     (its writer was killed, or is still writing): {e}",
-                    self.path.display()
+                    "arrow_read: {display} ends part-way through a record batch, which is dropped \
+                     (its writer was killed, or is still writing): {e}"
                 );
                 None
             }
-            batch => Some(batch),
+            Some(Err(e)) => Some(Err(e)),
         }
     }
 }

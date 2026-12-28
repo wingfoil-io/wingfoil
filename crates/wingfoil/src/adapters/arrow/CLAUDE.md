@@ -72,7 +72,15 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   EOF at a message boundary as end of stream), which is what makes a crash
   lose only the pending rows and a mid-run read possible. EOF *inside* a
   message is an error to arrow-ipc; `IpcBatches` ends the stream there instead,
-  with a warning, using `EofProbe` to tell a short file from a corrupt one. A
+  with a warning. **Running into the end of the file does not by itself mean a
+  kill**: a damaged length does it too. So it is damage, and an error, when a
+  whole message follows (`whole_message_after`), when the segment's marker
+  vouches for the file (`complete`), or when the stream ends before the file
+  does (a zeroed tail). Pinned by
+  `a_damaged_length_with_batches_after_it_is_an_error_not_a_short_file`,
+  `a_zeroed_tail_is_an_error_not_an_early_end` and
+  `damage_in_a_closed_segment_is_an_error_not_a_clean_stop`. A damaged length in
+  the last batch of an unclosed file still reads as a cut; nothing can tell. A
   batch over the 8 KiB write buffer takes several `write`s, so a kill does leave
   such files. Pinned at every byte offset by
   `a_file_cut_at_any_byte_reads_back_to_its_last_whole_batch`.

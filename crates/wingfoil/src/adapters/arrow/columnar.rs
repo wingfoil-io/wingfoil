@@ -674,7 +674,7 @@ fn create_segment(path: &Path) -> Result<(PathBuf, File)> {
     };
 
     let prefix = format!("{stem}.");
-    let mut last = 0;
+    let mut last: u64 = 0;
     for entry in std::fs::read_dir(dir)? {
         let taken = entry?.file_name();
         let number = taken
@@ -685,7 +685,9 @@ fn create_segment(path: &Path) -> Result<(PathBuf, File)> {
         last = last.max(number.unwrap_or(0));
     }
     loop {
-        last += 1;
+        last = last
+            .checked_add(1)
+            .with_context(|| format!("no segment number is left under {}", dir.display()))?;
         let path = dir.join(format!("{prefix}{last:06}{suffix}"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((path, file)),
