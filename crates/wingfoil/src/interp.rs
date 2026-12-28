@@ -574,6 +574,12 @@ impl<T> ExternalSource<T> {
 /// the dependency cycle: the source node has no upstreams, so the graph sees
 /// no loop. Clone-able so one source can be fed from several sites.
 ///
+/// The source carries one value per instant. If two sites send in the same
+/// cycle, the one that runs last is what comes back, and nodes run in wiring
+/// order: **the site wired last wins**. (Under legacy's layer order it was the
+/// deeper one.) Send from one site per cycle, or merge the candidates into one
+/// stream first, to say which is meant.
+///
 /// # Replacing legacy's `FeedbackSink::send`
 ///
 /// This type exposes **no** public `send`. Legacy's
@@ -3668,8 +3674,12 @@ impl Runner {
     /// already ranks first.
     ///
     /// Costs `O(nodes ranked after caller)`, at a cycle boundary: they all shift
-    /// up. That does not grow with splices already done, whose nodes rank before
-    /// the caller.
+    /// up. Splices already done under *this* caller do not add to that, their
+    /// nodes ranking before it. Splices under a caller wired later do, and so do
+    /// nodes since removed, whose ranks are never handed back. So a graph that
+    /// churns under two or more callers for its whole life pays more for each
+    /// splice under the earlier one as it goes: about 0.6 µs for every thousand
+    /// nodes ever added after that caller.
     ///
     /// Errors, changing nothing, if `new` already reads `caller`: the splice
     /// would close a cycle, which no order could serve.
@@ -3698,7 +3708,7 @@ impl Runner {
         if moving.contains(&lo) {
             bail!(
                 "splicing node {new} ({}) upstream of node {caller} ({}) would close a cycle: \
-                 it already reads that node",
+                 it is that node, or already reads it",
                 self.nodes[new].label,
                 self.nodes[caller].label
             );

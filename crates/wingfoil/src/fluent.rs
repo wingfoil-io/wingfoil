@@ -1039,7 +1039,7 @@ impl<T> Stream<T> {
     /// cycle to read the upstream's current value — this is how a custom node
     /// reaches its upstreams, the wingfoil analogue of a legacy `MutableNode`
     /// reading the `Rc<dyn Stream>`s it holds. The scheduler's single-fire,
-    /// layer-ordered dispatch guarantees the upstream has already written its
+    /// wiring-ordered dispatch guarantees the upstream has already written its
     /// slot this cycle before the custom node reads it.
     pub fn value_slot(&self) -> SlotRef<T>
     where
