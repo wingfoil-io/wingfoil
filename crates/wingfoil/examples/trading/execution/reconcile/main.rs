@@ -158,6 +158,20 @@ fn main() -> Result<()> {
         .marks(&inputs.marks)
         .build();
 
+    // Each mismatch, as it is found and re-based, read against the fold the
+    // re-base left. Wired ahead of the standing below, so on the instant of a
+    // re-base it prints first: a cycle runs in wiring order.
+    let _mismatches = mismatches
+        .join_passive(&standing, |mismatches, standing| {
+            (mismatches.clone(), standing.clone())
+        })
+        .with_time()
+        .for_each(|(t, (mismatches, standing))| {
+            for m in mismatches {
+                print_mismatch(*t, m, standing);
+            }
+            Ok(())
+        });
     // The standing, whenever it changes.
     let _standing = standing
         .map(|s: &Standing<Ticker>| (s.heard, s.disagreeing, s.rebased))
@@ -171,19 +185,6 @@ fn main() -> Result<()> {
                 (true, n, _) => format!("{n} position(s) disagree, inside the grace"),
             };
             println!("t={} {line}", secs(*t));
-            Ok(())
-        });
-    // Each mismatch, as it is found and re-based, read against the fold the
-    // re-base left.
-    let _mismatches = mismatches
-        .join_passive(&standing, |mismatches, standing| {
-            (mismatches.clone(), standing.clone())
-        })
-        .with_time()
-        .for_each(|(t, (mismatches, standing))| {
-            for m in mismatches {
-                print_mismatch(*t, m, standing);
-            }
             Ok(())
         });
 
