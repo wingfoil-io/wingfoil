@@ -2891,7 +2891,7 @@ impl Runner {
         let mut kernel = self.make_kernel(run_mode, run_for)?;
         // First error (from start or a cycle) wins; `stop`/`teardown` still
         // run afterwards regardless, matching the legacy engine.
-        let mut first_err: Option<anyhow::Error> = self.start_nodes(&mut kernel);
+        let mut first_err = self.start_graph(&mut kernel);
 
         if first_err.is_none() {
             // Both dispatch strategies produce identical observable results
@@ -2931,7 +2931,9 @@ impl Runner {
                  re-runs)"
             );
         }
-        crate::runtime::pin_current_thread(&self.cores)?;
+        // Reject invalid IDs before resetting or consuming a single-run graph.
+        #[cfg(target_os = "linux")]
+        crate::runtime::affinity::validate_cores(&self.cores)?;
         if self.has_run {
             self.reset();
         }
@@ -2986,6 +2988,14 @@ impl Runner {
         }
         kernel.set_timer_policy(self.timer);
         Ok(kernel)
+    }
+
+    /// Start workers under the caller's original mask, then pin only the
+    /// graph thread. A failed syscall takes the same cleanup path as a failed
+    /// node start, before either run loop can dispatch a cycle.
+    fn start_graph(&mut self, kernel: &mut Kernel) -> Option<anyhow::Error> {
+        self.start_nodes(kernel)
+            .or_else(|| crate::runtime::pin_current_thread(&self.cores).err())
     }
 
     /// Call every node's `start`, stopping at the first error (with node
@@ -3113,14 +3123,18 @@ impl Runner {
         self
     }
 
-    /// Pin the graph thread to these logical CPU IDs at the start of every
-    /// [`run`](Self::run) or `run_dynamic`, before starting any nodes.
-    /// A pinning error leaves the runner available for a retry.
+    /// Pin the graph thread to these logical CPU IDs on Linux. Each
+    /// [`run`](Self::run) or `run_dynamic` applies the mask after nodes start
+    /// and before the first cycle, so workers started by the graph inherit
+    /// the caller's original mask. The calling thread stays pinned afterwards.
+    /// Pinning does not reserve a CPU. See `isolcpus` for CPU isolation.
     ///
-    /// On Linux the thread stays pinned after the run. Start any workers
-    /// that need the original affinity first, since new threads inherit the
-    /// mask. An empty slice (the default) leaves the current mask alone.
-    /// Other platforms ignore this setting. See [`pin_current_thread`](crate::runtime::pin_current_thread).
+    /// An out-of-range ID fails before startup and can be corrected and
+    /// retried. If the kernel rejects the mask, the graph stops and tears
+    /// down normally, consuming a single-run graph.
+    ///
+    /// An empty slice (the default) or a non-Linux platform leaves the mask
+    /// unchanged. See [`pin_current_thread`](crate::runtime::pin_current_thread).
     ///
     /// ```no_run
     /// # use wingfoil::prelude::*;
@@ -3556,7 +3570,7 @@ impl Runner {
         self.begin_run()?;
         let mut kernel = self.make_kernel(run_mode, run_for)?;
 
-        let mut first_err: Option<anyhow::Error> = self.start_nodes(&mut kernel);
+        let mut first_err = self.start_graph(&mut kernel);
 
         if first_err.is_none() {
             // Scratch is reused across cycles and regrown as nodes are appended.

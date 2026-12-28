@@ -505,14 +505,20 @@ stops being software. The root README has
 ### Core pin
 
 The spin loop under `Activation::ALWAYS` runs on the graph thread. On Linux,
-`g.build().pin_to_cores(&[2, 3])` asks the kernel to schedule that thread on
-logical CPUs 2 and 3. Pick IDs allowed by your deployment. Each run applies
-the mask before starting any nodes and returns an error if pinning fails.
+`g.build().pin_to_cores(&[2])` keeps it on logical CPU 2. Choose a CPU
+allowed by your deployment. Pinning does not reserve that CPU. For isolation,
+see the Linux `isolcpus` boot parameter. A list gives the scheduler a fallback
+on a busy, non-isolated machine or keeps the thread on one socket while
+allowing it to move between cores there.
 
-The calling thread stays pinned after the run. New threads inherit its
-mask, so start workers that need a wider set first. For a compiled graph,
-call `wingfoil::runtime::pin_current_thread(&[2, 3])?` just before entering
-the graph. The [trading showcase](../examples/showcase/trading_e2e/#pinning-the-graph-thread-to-a-core)
+Each run applies the mask after starting the graph's workers and before the
+first cycle. Workers keep the original mask. The calling thread stays pinned
+after the run. If pinning fails, the run returns an error.
+
+For a compiled graph, call `wingfoil::runtime::pin_current_thread(&[2])?`
+just before entering the graph. Start workers that need a wider mask first,
+since new threads inherit the caller's mask.
+The [trading showcase](../examples/showcase/trading_e2e/#pinning-the-graph-thread-to-a-core)
 uses this helper for `WINGFOIL_PIN_GRAPH` and logs failures so it can keep
 running. Both APIs leave affinity unchanged on other platforms.
 

@@ -78,3 +78,39 @@ fn invalid_core_does_not_consume_a_single_run_graph() {
     assert_eq!(time, NanoTime::new(10));
     assert_eq!(burst.as_slice(), &[7]);
 }
+
+#[cfg(target_os = "linux")]
+fn check_spawn_affinity(run: fn(&mut wingfoil::interp::Runner)) {
+    std::thread::spawn(move || {
+        let original = allowed_cpus();
+        let cpu = original[0];
+        let g = GraphBuilder::new();
+        let worker = g.spawn(|w| w.constant(allowed_cpus())).with_time();
+        let graph = g.constant(7u64).map(|_| allowed_cpus()).with_time();
+        let mut runner = g.build().pin_to_cores(&[cpu]);
+        run(&mut runner);
+
+        assert_eq!(runner.value(&graph), (NanoTime::ZERO, vec![cpu]));
+        let (time, masks) = runner.value(&worker);
+        assert_eq!(time, NanoTime::ZERO);
+        assert_eq!(masks.as_slice(), &[original]);
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spawn_keeps_the_original_affinity() {
+    check_spawn_affinity(|runner| runner.run(HISTORICAL, RunFor::Forever).unwrap());
+}
+
+#[cfg(all(target_os = "linux", feature = "dynamic-graph"))]
+#[test]
+fn dynamic_spawn_keeps_the_original_affinity() {
+    check_spawn_affinity(|runner| {
+        runner
+            .run_dynamic(HISTORICAL, RunFor::Forever, |_, _| Ok(()))
+            .unwrap();
+    });
+}
