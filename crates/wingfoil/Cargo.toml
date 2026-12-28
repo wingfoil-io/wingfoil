@@ -886,6 +886,11 @@ required-features = ["async"]
 # --- Adapters ----------------------------------------------------------------
 
 [[example]]
+name = "ws_capture"
+path = "examples/adapters/ws_capture/main.rs"
+required-features = ["ws", "arrow"]
+
+[[example]]
 name = "arrow_adapter"
 path = "examples/adapters/arrow/main.rs"
 required-features = ["arrow"]
