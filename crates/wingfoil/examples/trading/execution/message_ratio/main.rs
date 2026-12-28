@@ -116,7 +116,9 @@ fn main() -> anyhow::Result<()> {
     // how many requests are waiting on it.
     let venue = SimVenue::new(VENUE, EPOCH, &inputs.touches).with_latency(LATENCY);
     let oms = g.oms(CONFIG, EPOCH).venue(&venue);
-    let reports = oms.session().reports;
+    // The three printers below are wired in the order one instant reads in, as
+    // a cycle runs in wiring order: what was heard, the decision, what was sent.
+    oms.session().reports.print_items("heard");
     let (requests, _pacing, standing) = oms
         .reading(|oms| (oms.ratio().unwrap_or_default(), oms.pacing().waiting))
         .desired(&inputs.desired)
@@ -126,8 +128,6 @@ fn main() -> anyhow::Result<()> {
     inputs
         .desired
         .join_passive(&standing, |wanted, standing| (wanted.clone(), *standing))
-        // The instant is the decision's own `as_of`, not a `with_time` node:
-        // one hop fewer keeps this line ahead of the `sent` it causes.
         .for_each(|(wanted, ((messages, fills), waiting))| {
             let Some(t) = wanted.first().map(|d| d.as_of) else {
                 return Ok(());
@@ -151,7 +151,6 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         });
     requests.print_items("sent");
-    reports.print_items("heard");
 
     let mut runner = g.build();
     runner.run(

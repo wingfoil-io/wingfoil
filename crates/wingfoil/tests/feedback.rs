@@ -82,6 +82,31 @@ fn feedback_sink_clones() {
     let _sink2 = sink.clone();
 }
 
+/// One source fed from two sites in the same cycle carries one value back: the
+/// one sent by the site that ran last, and nodes run in wiring order, so the
+/// site wired last. The deeper branch is wired first here; under legacy's layer
+/// order it ran last and won (deviation register B7).
+#[test]
+fn feedback_from_two_sites_returns_the_one_wired_last() {
+    let g = GraphBuilder::new();
+    let (fed_back, sink) = g.feedback::<u64>();
+    let ticks = g.ticker(Duration::from_nanos(100)).count();
+    let _deep = ticks.map(|n| *n).map(|n| n + 1000).feedback(&sink);
+    let _shallow = ticks.map(|n| n + 2000).feedback(&sink.clone());
+    let echoed = fed_back.with_time().accumulate();
+
+    let mut r = g.build();
+    r.run(HISTORICAL, RunFor::Cycles(6)).unwrap();
+    assert_eq!(
+        vec![
+            (NanoTime::new(1), 2001),
+            (NanoTime::new(101), 2002),
+            (NanoTime::new(201), 2003)
+        ],
+        r.value(&echoed)
+    );
+}
+
 /// A *conditional* send — the case legacy spelled `sink.send(value, &mut
 /// GraphState)` from inside a running op. `map_filter` in front of
 /// `stream.feedback(&sink)` is the whole replacement: only values that pass

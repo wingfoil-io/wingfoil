@@ -50,6 +50,11 @@ Per node, in this order, no exceptions:
 4. write the tests as parity tests — values **and** tick times. If a legacy
    node is the twin, its unit tests are the oracle.
 
+An op never chooses when in a cycle it runs. Every tier runs a cycle in wiring
+order, which puts each node after everything it reads. If one op must run after
+another, give it an edge (`passive = [..]` if it should not trigger); do not
+have them meet through shared state.
+
 ## Flush pending state on the final cycle
 
 If an op holds pending state that represents a value the user would otherwise

@@ -625,9 +625,9 @@ fix = ["dep:rustls", "dep:webpki-roots", "dep:kanal", "chrono/now"]
 fix-integration-test = ["fix"]
 # Runtime graph dynamism: append nodes and splice edges into a live graph
 # mid-run (`Runner::run_dynamic` + `Extension`). Mirrors legacy wingfoil's
-# `dynamic-graph` feature; off the default hot path until wired in. The layered
-# `(layer, index)` dispatch it relies on is always on (it is byte-identical to
-# the old index order on static graphs). Fixed-topology *routing*
+# `dynamic-graph` feature; off the default hot path until wired in. The ranked
+# dispatch it relies on is always on (a node's rank is its wiring index until
+# a splice moves it). Fixed-topology *routing*
 # (`Builder::demux` / `demux_map` / `demux_it`) is **not** behind this feature —
 # it mutates nothing, and legacy's `nodes/demux.rs` is ungated too.
 dynamic-graph = []
