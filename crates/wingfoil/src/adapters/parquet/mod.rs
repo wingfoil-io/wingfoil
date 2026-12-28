@@ -14,7 +14,7 @@
 //! **This is the compact archive and backtest format.** A Parquet file is
 //! write-once: rows are buffered into row groups, compressed, and the footer
 //! that makes the file readable is written last. For a capture that must be
-//! durable tick by tick and readable while written, use the
+//! survive a crash and be readable while written, use the
 //! [`arrow`](crate::adapters::arrow) adapter; compacting a capture into Parquet
 //! is then just a graph:
 //!
@@ -561,6 +561,8 @@ fn sink_config(options: ParquetWriteOptions) -> SinkConfig {
         batch_size: options.batch_size,
         time_column: options.time_column,
         flush_every_tick: false,
+        flush_interval: None,
+        segments: false,
     }
 }
 
@@ -584,8 +586,7 @@ struct ParquetFile {
 impl BatchFileWriter for ParquetFile {
     type Options = WriterProperties;
 
-    fn create(path: &Path, schema: &SchemaRef, properties: &WriterProperties) -> Result<Self> {
-        let file = File::create(path)?;
+    fn create(file: File, schema: &SchemaRef, properties: &WriterProperties) -> Result<Self> {
         let writer = ArrowWriter::try_new(file, schema.clone(), Some(properties.clone()))?;
         Ok(Self { writer })
     }

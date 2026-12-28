@@ -22,7 +22,7 @@
 //!   sink) behind the `csv` feature, the parsing cousin of [`lines`].
 //! - [`arrow`] — a serde-typed Apache Arrow IPC streaming-format (`.arrows`)
 //!   file adapter (lazy, bounded historical replay source over a file or a
-//!   directory tree + a flush-per-tick, crash-tolerant file sink with optional
+//!   directory tree + a batching, crash-tolerant file sink with optional
 //!   Hive-style time partitioning) behind the `arrow` feature, the columnar
 //!   cousin of [`csv`] and the durable live-capture format.
 //! - [`parquet`] — a serde-typed Apache Parquet file adapter (lazy, bounded

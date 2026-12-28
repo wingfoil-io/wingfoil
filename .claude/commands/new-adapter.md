@@ -146,7 +146,7 @@ run mode from the `RunParams` the factory already takes.
 **A live-only adapter is backtested by capture, and needs no recorder of its
 own.** A live source is a stream; the `arrow` sink writes any stream of serde
 structs to disk a tick at a time (crash-tolerant, optionally partitioned by
-hour), and `arrow_read` replays the file at the engine times it was written.
+hour, and with `segments` safe to restart), and `arrow_read` replays the file at the engine times it was written.
 So the backtest is the same graph with `arrow_read` in place of the live
 factory. What the adapter owes that pattern is **one stream to capture**: if it
 hands out several outputs from one connection (frames and a status stream),
@@ -755,9 +755,37 @@ buffers rows between ticks, would lose its tail. Hold the writer in an
 `Rc<RefCell<_>>` shared by a `for_each` and a
 `StreamOps::finally` on the `for_each`'s output —
 `finally` runs at teardown even after a cycle aborted the run — and make the
-close idempotent. Prove the teardown path with a test that **fails** when the
+close idempotent. If closing needs the engine clock (the time a file ends at),
+use `register_op1_with_stop`, whose `stop` hook has a `Ctx` and also runs after an
+aborted run; pair it with `compose_spawn_at_start` when the file belongs to a run
+rather than to the graph. Prove the teardown path with a test that **fails** when the
 `finally` body is stubbed out (an aborted run whose rows were still buffered).
 `adapters::arrow` (`arrow/columnar.rs`'s `wire_batch_sink`) is the reference.
+
+**A file sink someone will leave running needs four answers.** `arrow`'s
+`segments` is the worked case; settle them before the first capture is taken,
+because none can be added to a file afterwards.
+
+1. *What does a restart do to the file that is there?* `File::create` destroys
+   it. Never reopen: `create_new` a numbered name, which also makes two processes
+   on one path safe with no lock file to recover after a kill.
+2. *What does a kill part-way through a write leave, and can the reader read it?*
+   Do not trust a format's "crash-tolerant" label. Arrow IPC accepts end-of-file
+   between messages and refuses it inside one, and our docs claimed otherwise
+   until a test cut a file at **every byte** and read each prefix back. Write
+   that test. Tell a short file from a corrupt one and keep the second an
+   error. "A read ran into the end of the file" does **not** tell them apart:
+   a damaged length does that too, and treating it as a kill silently drops
+   every row after it. A killed writer wrote nothing after the message it died
+   in, so look for a whole message further on, and fuzz a file byte by byte
+   against the previous behaviour to find what the rule misses.
+3. *Can a reader tell a quiet source from an absent recorder?* Only if the writer
+   says when it started and stopped. Record the stop somewhere atomic (temp file
+   and rename), and let its absence mean "cut off".
+4. *Does it survive a real SIGKILL?* Test it with one: re-run the test binary on
+   an `#[ignore]`d test as the child process
+   (`a_killed_recorder_loses_nothing`), which needs no helper binary and works
+   under nextest.
 
 **A second format on an existing core reuses it; it does not copy it.**
 `parquet` is built on `arrow`'s columnar core: the core module is

@@ -9,8 +9,8 @@
 //! Nothing here is a recorder. A live source is a stream, any sink can write a
 //! stream down, and that sink's reader is a historical source of the same type
 //! — so a backtest is the same graph with its source swapped. The `arrow` sink
-//! is the one to capture with: it puts every tick on disk as it happens, and a
-//! file cut off by a crash still reads back.
+//! is the one to capture with: it writes a batch at least once a second, and a
+//! file cut off by a crash still reads back to the last one.
 //!
 //! The stream to capture is [`ws_items`]: the connection as one stream, frames
 //! and status transitions together. Captured apart and replayed by two readers,
