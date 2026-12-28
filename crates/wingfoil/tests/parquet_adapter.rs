@@ -865,7 +865,7 @@ fn compaction_from_arrow_capture() {
         .map(|(t, b)| (*t + Duration::from_nanos(LAG), b.clone()))
         .collect();
 
-    // Capture: hourly Arrow IPC, flushed every tick.
+    // Capture: hourly Arrow IPC.
     let capture = tmp("compact_arrow");
     let g = GraphBuilder::new();
     let _sink = parquet_read(&g, &input, |r: &Quote| NanoTime::new(r.ts + LAG))

@@ -2,7 +2,7 @@
 
 A serde-typed Apache Arrow IPC **streaming-format** (`.arrows`) file adapter —
 a lazy, bounded historical replay **source** over a file or a directory tree,
-and a flush-per-tick, crash-tolerant file **sink** with optional Hive-style
+and a batching, crash-tolerant file **sink** with optional Hive-style
 time partitioning. **Wingfoil-only**: there is no legacy twin, so no port-plan
 entry and no parity tests. The columnar cousin of [`csv`](../csv/CLAUDE.md).
 
@@ -22,6 +22,8 @@ adapters/
                         #   trace_fields, BatchBuilder, TimePartition +
                         #   PartitionKey, BatchFileWriter, wire_batch_sink,
                         #   input_files, replay_batch_files
+  arrow/capture.rs      # segments: start/closed records, arrow_segments,
+                        #   arrow_read_capture, CaptureItem
   arrow/CLAUDE.md       # this file
 ```
 
@@ -29,11 +31,13 @@ adapters/
 
 ```toml
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:serde_arrow", "async", "dep:async-stream"]
+arrow-zstd = ["arrow", "arrow-ipc/zstd"]
 ```
 
 `async` buys the lazy, bounded replay (as for `csv`); the sink is synchronous.
-`arrow-ipc` is built without its lz4/zstd codecs, so compressed streams written
-elsewhere fail to decode.
+`arrow-zstd` is separate because zstd is a C library. Without it
+`ArrowCompression::Zstd` does not exist and a compressed file fails to decode;
+lz4 is not offered (add `arrow-ipc/lz4` and a variant when someone needs it).
 
 ## Entry points
 
@@ -41,11 +45,15 @@ elsewhere fail to decode.
 |---|---|---|
 | `arrow_read(g, path, get_time)` | source | `Result<Stream<Burst<T>>>`; `path` is a file or a directory |
 | `arrow_read_with_options(g, path, get_time, ArrowReadOptions)` | source | `buffer_size`, default `Some(1024)` |
+| `arrow_read_capture::<T>(g, path, ArrowReadOptions)` | source | `Result<Stream<Burst<CaptureItem<T>>>>`; segmented captures only; rows stamped from the file's time column, so no `get_time` |
+| `arrow_segments(path)` | function | `Result<Vec<ArrowSegment>>`: `path`, `start`, `last_row`, `closed`, `end()` |
+| `CaptureItem<T>` | enum | `Started` / `Row(T)` / `Stopped { clean }` |
 | `ArrowSinkOps::arrow_write(path)` | sink trait (provided) | on `Stream<Burst<T>>` **and** `Stream<T>` |
 | `ArrowSinkOps::arrow_write_with_options(path, ArrowWriteOptions)` | sink trait (required) | |
 | `ArrowSinkOps::arrow_write_partitioned(root, TimePartition)` | sink trait (provided) | |
 | `ArrowSinkOps::arrow_write_partitioned_with_options(root, TimePartition, ArrowWriteOptions)` | sink trait (required) | |
-| `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` true, `time_column` `Some("time")`, `file_name` `data.arrows` |
+| `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` false, `flush_interval` `Some(1s)`, `time_column` `Some("time")`, `file_name` `data.arrows`, `compression` `Uncompressed`, `segments` false |
+| `ArrowCompression` | enum | `Uncompressed`, and `Zstd` under `arrow-zstd` |
 | `TimePartition` | enum | `Year` / `Month` / `Day` / `Hour`, UTC, defined in `columnar.rs` and re-exported |
 
 Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
@@ -58,11 +66,38 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   `aborted_run_leaves_a_readable_file` and
   `sink_without_per_tick_flush_writes_at_teardown` fail if it is removed.
 - **Every batch is flushed to the OS on write** (`IpcFile::write`), not
-  `fsync`ed. With `flush_every_tick` (default) that is once per tick; without
-  it, once per full `batch_size`, per partition switch, and at teardown.
+  `fsync`ed. By default that is once per full `batch_size`, once the oldest
+  pending row is `flush_interval` old, per partition switch, and at teardown;
+  with `flush_every_tick`, once per tick.
+- **The age bound is a node of its own** (`BatchSinkFlush`, `SCHEDULES`), wired
+  after the per-tick closure. It writes overdue rows whenever it runs, and in
+  **real time only** schedules itself for when the oldest pending row falls
+  due, which is what gets a feed that has gone quiet onto disk. It does not
+  schedule in a backtest: a callback queued past the last row would move the
+  end of a `RunFor::Forever` run, and teardown writes the rest anyway. Graph
+  time decides in both modes, so a backtest's files are the same every run.
+  Pinned by `the_default_batches_ticks_until_the_oldest_is_a_second_old` and
+  `a_quiet_realtime_feed_is_written_when_the_interval_is_up`. `parquet` passes
+  `None`: its file is unreadable until its footer is written, so an early
+  batch buys nothing.
 - **A file without the end-of-stream marker still reads** (arrow-ipc treats
   EOF at a message boundary as end of stream), which is what makes a crash
-  lose only the pending rows and a mid-run read possible.
+  lose only the pending rows and a mid-run read possible. EOF *inside* a
+  message is an error to arrow-ipc; `IpcBatches` ends the stream there instead,
+  with a warning. **Running into the end of the file does not by itself mean a
+  kill**: a damaged length does it too. So it is damage, and an error, when a
+  whole message follows (`whole_message_after`), when the segment's marker
+  vouches for the file (`complete`), or when the stream ends before the file
+  does (a zeroed tail). Pinned by
+  `a_damaged_length_with_batches_after_it_is_an_error_not_a_short_file`,
+  `a_zeroed_tail_is_an_error_not_an_early_end` and
+  `damage_in_a_closed_segment_is_an_error_not_a_clean_stop`. A damaged length in
+  the last batch of an unclosed file still reads as a cut; nothing can tell. A
+  batch over the 8 KiB write buffer takes several `write`s, so a kill does leave
+  such files. Pinned at every byte offset by
+  `a_file_cut_at_any_byte_reads_back_to_its_last_whole_batch`.
+- **Compressing one-row batches saves little or nothing.** Numbers in the module
+  docs; pinned by `zstd_round_trips_and_shrinks_batched_text`.
 - **The `time` column is `Timestamp(Nanosecond, None)`** and deserializes into
   `i64`, not `u64`/`NanoTime` (serde_arrow rejects those). A read type that
   wants the capture times names `time: i64`.
@@ -82,7 +117,34 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   a probe builder first; a failure never touches the real one. Pinned by
   `unserializable_record_keeps_earlier_rows`.
 - **One open file in a partitioned sink**, switched when the UTC partition key
-  changes (graph time is monotonic). Partition files are truncated if they exist.
+  changes (graph time is monotonic). Files are truncated if they exist, unless
+  `segments` is set; pinned by `a_restart_truncates_by_default`.
+- **`segments` never opens an existing file.** `create_segment` picks the next
+  number and relies on `create_new` for exclusivity, so concurrent recorders
+  need no lock file (a lock would have to be recovered after every hard kill,
+  the very case this is for). Segments belong to a *run*: the first is opened by
+  a `start` hook and the last closed by a `stop` hook, not at wiring and
+  `finally` like a truncating sink. `segments` is core config
+  (`SinkConfig`), so `parquet` could offer it; it does not, because a killed
+  Parquet file has no footer and cannot be read at all.
+- **A segment's start is in its schema metadata, its end in a sidecar**
+  (`_<file>.closed`, temp file + rename). The stream format has nowhere to put
+  something learned after the header, and an end-of-stream marker alone says
+  neither when nor, on a torn file, whether. The sidecar records the segment's
+  length, so it cannot vouch for a file that lost its tail. No sidecar always
+  means "cut off", the conservative reading.
+- **A gap is known only as well as the last row before it.** Killed recorders do
+  not say when. Do not present `last_row` of an unclosed segment as the time of
+  the crash.
+- **Segment times are the graph's clock, not the wall's**: the run's start, the
+  tick that rolled the partition, and at the end `ctx.time()` or, in real time,
+  now (a quiet feed's last cycle can be long past). That is why the closing hook
+  is an op's `stop`, which has a `Ctx`, and not `finally`.
+- **`arrow_read_capture` opens files lazily by start time** and `Merge` drops a
+  drained one, so open files are bounded by overlapping recorders, not by
+  restarts. `arrow_read` on a directory still opens a whole partition at once.
+- **A file cut inside its header is skipped in a directory read**, an error when
+  named directly (`open_stream`'s `skip_headerless`).
 - **A decode error can pre-empt the last good group.** The historical receiver
   reads one group ahead to close a same-time group, so an error arriving as
   that look-ahead aborts before the group before it is delivered. That is the
@@ -93,17 +155,17 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
 
 Canonical list: the `# Deviations` block in `arrow/mod.rs` (departures from the
 `/new-adapter` conventions, since there is no legacy oracle): `for_each` +
-`finally` instead of `for_each_mut`, and per-tick flush as the default.
+`finally` instead of `for_each_mut`.
 
 ## Tests
 
 | File | Gate | Needs |
 |---|---|---|
-| `tests/arrow_adapter.rs` | `#![cfg(feature = "arrow")]` | nothing |
+| `tests/arrow_adapter.rs` | `#![cfg(feature = "arrow")]`, `mod compressed` on `arrow-zstd` | nothing |
 | inline `mod tests` in `arrow/mod.rs` / `arrow/columnar.rs` | feature | nothing |
 
 ```bash
-cargo test -p wingfoil --features arrow --test arrow_adapter
+cargo test -p wingfoil --features arrow-zstd --test arrow_adapter
 cargo test -p wingfoil --features arrow --lib adapters::arrow
 ```
 
@@ -117,7 +179,8 @@ integration test). Runs in `rust-test.yml`'s `test` job.
 
 ## Python
 
-Not bound yet — follow-up (`/bind-adapter arrow`).
+Not bound yet, any of it — follow-up (`/bind-adapter arrow`), deviation register
+D32.
 
 ## Pre-commit
 
@@ -125,5 +188,5 @@ Not bound yet — follow-up (`/bind-adapter arrow`).
 cargo fmt --all
 cargo lint
 cargo lint-all
-cargo test -p wingfoil --features arrow
+cargo test -p wingfoil --features arrow-zstd
 ```

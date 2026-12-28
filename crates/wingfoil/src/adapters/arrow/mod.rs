@@ -1,6 +1,6 @@
 //! An Apache Arrow IPC **streaming-format** file adapter (`.arrows`) — a
 //! serde-typed, lazy, bounded-memory replay **source** and an append-only,
-//! flush-per-tick, crash-tolerant file **sink**, with optional Hive-style time
+//! crash-tolerant file **sink**, with optional Hive-style time
 //! partitioning. The columnar cousin of the [`csv`](crate::adapters::csv)
 //! adapter.
 //!
@@ -9,9 +9,12 @@
 //! takes. [`serde_arrow`] maps them to and from Arrow record batches, so a
 //! record type needs no Arrow-specific code.
 //!
-//! **This is the durable live-capture format.** Every tick's rows reach the OS
-//! as one self-contained IPC message, so a file is readable while it is being
-//! written and a crash loses at most the rows of the tick in flight. The
+//! **This is the live-capture format.** Rows reach the OS as self-contained IPC
+//! messages, so a file is readable while it is being written and a crash loses
+//! only the rows not yet written: by default at most a second's worth, or with
+//! [`flush_every_tick`](ArrowWriteOptions::flush_every_tick) the tick in
+//! flight. It is not guaranteed delivery; a feed that must not lose a message
+//! wants a log built for that. The
 //! `parquet` adapter is the compact archive / backtest format, built on the
 //! same columnar core (`adapters/arrow/columnar.rs`); compacting a capture is
 //! just a graph — `arrow_read(dir)` into `parquet_write_partitioned(...)`.
@@ -21,8 +24,8 @@
 //! **None from legacy — there is no legacy `arrow` adapter.** This module is new
 //! capability in wingfoil (like [`lines`](crate::adapters::lines) and
 //! [`ws`](crate::adapters::ws)), so nothing here can regress against a parity
-//! oracle and the deviation register carries no row for it. Two departures from
-//! the `/new-adapter` conventions are deliberate:
+//! oracle and the deviation register carries no row for it. One departure from
+//! the `/new-adapter` conventions is deliberate:
 //!
 //! 1. **The sink is `for_each` + [`finally`](crate::fluent::StreamOps::finally),
 //!    not `for_each_mut`.** The writer must be *finished* at teardown — the
@@ -31,12 +34,6 @@
 //!    `Rc<RefCell<_>>` shared by the per-tick closure and the `finally`
 //!    closure; `finally` runs even when a cycle aborts the run, so the file
 //!    holds every row pushed before the abort.
-//! 2. **Per-tick flush is the default** ([`ArrowWriteOptions::flush_every_tick`]).
-//!    A columnar format usually batches for size; this one's job is durable live
-//!    capture, so each tick becomes its own record batch and is flushed to the
-//!    OS before the cycle ends. Set it to `false` (with a larger
-//!    [`batch_size`](ArrowWriteOptions::batch_size)) for fewer, larger batches
-//!    when durability per tick does not matter.
 //!
 //! # Layering
 //!
@@ -48,6 +45,8 @@
 //!   [`GraphBuilder`] (and [`arrow_read_with_options`] for
 //!   [`ArrowReadOptions`]): deterministic historical replay of an `.arrows`
 //!   file or a directory tree of them, emitting `Stream<Burst<T>>`.
+//!   [`arrow_read_capture`] replays a segmented capture with its recorder's
+//!   starts and stops in the stream.
 //! - **Sink** — the [`ArrowSinkOps`] extension trait on `Stream<Burst<T>>` (and,
 //!   for convenience, `Stream<T>` — each value auto-wrapped into a one-element
 //!   burst), enabled with `use wingfoil::adapters::arrow::ArrowSinkOps;`.
@@ -87,9 +86,7 @@
 //! capture at the graph times that wrote it, name the column in `T` as an
 //! `i64` (nanoseconds since the epoch — the `Timestamp` column does not
 //! deserialize into `u64` or [`NanoTime`]) and stamp with
-//! `|r| NanoTime::new(r.time as u64)`. Compressed IPC
-//! streams (lz4 / zstd buffers) are not supported: the codecs are not compiled
-//! in, and such a batch fails to decode.
+//! `|r| NanoTime::new(r.time as u64)`.
 //!
 //! # Hive partitioning
 //!
@@ -114,9 +111,10 @@
 //! carries the `time` column, so it is self-describing without its path.
 //!
 //! The file inside each partition is [`ArrowWriteOptions::file_name`]
-//! (`data.arrows` by default) and is **truncated** if it exists — two runs into
-//! one root overwrite each other's partitions unless they use different file
-//! names.
+//! (`data.arrows` by default) and is **truncated** if it exists: a run into a
+//! root that already holds the partition it is in destroys that partition's
+//! rows. A capture that will be restarted wants
+//! [`segments`](#surviving-a-restart).
 //!
 //! Given a **directory**, [`arrow_read`] walks it recursively for `*.arrows`
 //! files (ignoring everything else) and replays them as a single stream, so a
@@ -135,30 +133,150 @@
 //! error naming it). Each tick pushes the burst's rows into a `serde_arrow`
 //! builder one record at a time — a leading `time` column carrying the graph
 //! time as `Timestamp(Nanosecond, None)`, then `T`'s fields. When
-//! [`batch_size`](ArrowWriteOptions::batch_size) rows are pending, or at the
-//! end of the tick when [`flush_every_tick`](ArrowWriteOptions::flush_every_tick),
+//! [`batch_size`](ArrowWriteOptions::batch_size) rows are pending, when the
+//! oldest has waited [`flush_interval`](ArrowWriteOptions::flush_interval), or
+//! at the end of the tick with
+//! [`flush_every_tick`](ArrowWriteOptions::flush_every_tick),
 //! the pending rows become one record batch, appended and flushed to the OS
 //! (not `fsync`ed — a power cut is the OS's to survive). Teardown writes what
-//! is still pending plus the end-of-stream marker. A file cut off without that
-//! marker (a crash) still reads back to its last complete batch.
+//! is still pending plus the end-of-stream marker. A file cut off anywhere after
+//! its schema message (a crash, a copy taken mid-write) still reads back to its
+//! last complete batch; the reader logs a warning if it drops a partial one.
 //!
 //! The sink is run-mode agnostic: the `time` column is the replayed engine time
 //! in a backtest and the live engine time in real time. Set
 //! [`ArrowWriteOptions::time_column`] to `None` to write `T`'s columns only.
 //! Every I/O or serialization error aborts the run with `arrow_write` and path
 //! context.
+//!
+//! # Surviving a restart
+//!
+//! By default a sink **truncates** the file it opens, which is right for the
+//! output of a backtest and wrong for a capture: restart the recorder and what
+//! it had is gone (all of it for [`arrow_write`](ArrowSinkOps::arrow_write), the
+//! current partition for a partitioned sink). A stream file cannot safely be
+//! appended to either, since a killed writer leaves no end marker and possibly
+//! half a batch.
+//!
+//! So [`ArrowWriteOptions::segments`] never opens a file that exists. Each run
+//! creates a new numbered one beside the last, when the run starts:
+//!
+//! ```text
+//! root/year=2026/month=10/day=04/hour=09/data.000001.arrows   # killed at 09:20
+//! root/year=2026/month=10/day=04/hour=09/data.000002.arrows   # restarted at 09:21
+//! root/year=2026/month=10/day=04/hour=10/data.000001.arrows   # the same run, next hour
+//! ```
+//!
+//! [`arrow_read`] on the **directory** replays them as one stream in time order.
+//! There is no lock file: the filesystem refuses to create a name twice, so two
+//! recorders pointed at one directory, by accident or as a redundant pair, take
+//! different numbers and cannot touch each other's files. (Their rows are then
+//! both there, and a replay delivers both.) Keep one capture to a directory,
+//! because a directory reads back as one stream.
+//!
+//! Three things to know before turning it on:
+//!
+//! - **Start in an empty directory.** A file written without `segments` beside
+//!   the numbered ones records nothing about when it ran, and
+//!   [`arrow_segments`] and [`arrow_read_capture`] refuse the directory. Move
+//!   the old file out, or read the lot with [`arrow_read`].
+//! - **[`arrow_read`] opens every file of a directory at once**, so a recorder
+//!   restarted hundreds of times into one unpartitioned directory can run it
+//!   out of file descriptors. Partition the capture, or replay it with
+//!   [`arrow_read_capture`], which holds open only the files that overlap.
+//! - **One capture has one time column.** Change
+//!   [`time_column`](ArrowWriteOptions::time_column) between runs and
+//!   [`arrow_read_capture`] refuses the capture at wiring.
+//!
+//! # Was the feed quiet, or was nobody recording?
+//!
+//! The rows alone cannot say. So a segment also records, on the clock of its
+//! rows, **when its recorder started** (in its schema metadata) and, once
+//! finished, **when it stopped** (in a small marker beside it,
+//! `_data.000001.arrows.closed`, renamed into place whole). A segment without a
+//! marker was cut off: its recorder was running at the last row and for some
+//! unknown time after. A failed write leaves no marker either. A run aborted by
+//! something else does, because the sink still shut down in order.
+//!
+//! - [`arrow_segments`] lists a capture's segments with those times.
+//! - [`arrow_read_capture`] replays the capture with the recorder's starts and
+//!   stops in the stream: a [`CaptureItem`] is a row, `Started`, or
+//!   `Stopped { clean }`. They are in-band, like the status items of
+//!   [`ws_items`](crate::adapters::ws), so a graph sees them in order with the
+//!   rows, and can treat a stop exactly as it would treat losing its feed.
+//!
+//! What is *not* knowable is how long a killed recorder outlived its last row,
+//! so a gap after a kill is reported from that row and may be shorter than it
+//! looks. On a feed that can be silent for long, merge a slow `ticker` into the
+//! captured stream as a row of its own: every tick then bounds it.
+//!
+//! Three more limits, all from reading the clock the rows are on:
+//!
+//! - **A clock that steps back across a restart hides the gap.** The second
+//!   run's segment then starts before the first one's last row, which is what
+//!   two overlapping recorders look like, and the two read as one stretch.
+//! - **A capture listed while its recorder is rolling to the next partition can
+//!   look cleanly stopped.** The old file is closed a moment before the new one
+//!   exists. Replaying a live capture is a snapshot; list it again to be sure.
+//! - **[`arrow_read_capture`] replays from the capture's start.** Its first
+//!   item is `Started` at the first segment's start, so run it with
+//!   `RunMode::HistoricalFrom(t)` at or before that; a later `t` is an error
+//!   rather than a replay of part of the capture.
+//!
+//! ## After a hard kill
+//!
+//! | Killed | What is left |
+//! |---|---|
+//! | before the first file's schema message is out | nothing usable; the file is skipped, and that run is not known to have happened |
+//! | with rows pending (the default) | all but the pending rows: at most `flush_interval` of them (a second), and fewer than `batch_size` |
+//! | between ticks, with `flush_every_tick` | every row |
+//! | during a write | every batch before it; the one being written is dropped on read |
+//! | while finishing | every row; if the marker was not out, the segment reads as cut off |
+//!
+//! That is a *process* dying. Nothing is `fsync`ed, so a power cut or kernel
+//! crash can also lose what the OS had not written back.
+//!
+//! # Compression
+//!
+//! Off by default. With the `arrow-zstd` cargo feature,
+//! [`ArrowWriteOptions::compression`] takes `ArrowCompression::Zstd` and every
+//! column buffer is compressed on its own. A reader needs no option — each batch
+//! names its codec — but it does need the same feature: without it a compressed
+//! batch fails to decode. lz4 streams are not supported.
+//!
+//! **The gain comes from the batch, not the codec.** A batch carries the best
+//! part of a kilobyte of uncompressed framing whatever it holds — a description
+//! of every column's buffers, each padded — and shares no history with the
+//! batch before it. So a one-row batch is mostly framing, and compressing it
+//! gains nothing. Measured on 200,000 one-row ticks of ~130-byte JSON-like
+//! text, optimized build:
+//!
+//! | Batch | Uncompressed | zstd |
+//! |---|---|---|
+//! | one per tick | 1088 bytes/row, 5.3 µs | 1147 bytes/row, 14.1 µs |
+//! | 64 rows | 176 bytes/row, 0.9 µs | 38 bytes/row, 1.3 µs |
+//! | 1024 rows | 166 bytes/row, 0.7 µs | 22 bytes/row, 0.9 µs |
+//!
+//! That is why batching is the default, and why it is bounded two ways: a batch
+//! is written when [`batch_size`](ArrowWriteOptions::batch_size) rows are
+//! pending, or when the oldest has waited
+//! [`flush_interval`](ArrowWriteOptions::flush_interval). A busy feed fills
+//! batches and compresses well; a slow one writes small batches of what little
+//! it has, and is never more than the interval behind.
 
+mod capture;
 pub(crate) mod columnar;
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
-use std::path::Path;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::StreamWriter;
-use arrow_schema::SchemaRef;
+use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow_schema::{ArrowError, SchemaRef};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wingfoil::NanoTime;
@@ -166,6 +284,7 @@ use wingfoil::NanoTime;
 use crate::fluent::{GraphBuilder, Stream, StreamOps};
 use crate::{Burst, burst};
 
+pub use capture::{ArrowSegment, CaptureItem, arrow_read_capture, arrow_segments};
 pub use columnar::TimePartition;
 use columnar::{BatchFileWriter, SinkConfig, SinkTarget};
 
@@ -194,6 +313,35 @@ impl Default for ArrowReadOptions {
     }
 }
 
+/// The codec applied to every column buffer of the batches the sink writes. See
+/// the [module docs](self#compression) for what it does and does not save.
+///
+/// Only the codecs compiled into this build are offered; the enum is
+/// `#[non_exhaustive]` so more can be added without a breaking change.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArrowCompression {
+    /// No compression. The default.
+    #[default]
+    Uncompressed,
+    /// Zstandard at its default level. Needs the `arrow-zstd` feature.
+    #[cfg(feature = "arrow-zstd")]
+    Zstd,
+}
+
+impl ArrowCompression {
+    fn ipc_options(self) -> Result<IpcWriteOptions> {
+        let codec = match self {
+            Self::Uncompressed => None,
+            #[cfg(feature = "arrow-zstd")]
+            Self::Zstd => Some(arrow_ipc::CompressionType::ZSTD),
+        };
+        IpcWriteOptions::default()
+            .try_with_compression(codec)
+            .context("arrow_write: setting the IPC compression codec")
+    }
+}
+
 /// Knobs for [`ArrowSinkOps::arrow_write_with_options`] and
 /// [`ArrowSinkOps::arrow_write_partitioned_with_options`]; the plain methods use
 /// the default, which is pinned by a unit test.
@@ -204,11 +352,28 @@ pub struct ArrowWriteOptions {
     /// as `1`.
     pub batch_size: usize,
     /// Write the pending rows as a batch at the end of every tick, so each
-    /// tick is on disk before the next cycle. Default `true` — the format's
-    /// job is durable live capture. With `false`, rows are written only when
-    /// `batch_size` fills, when a partitioned sink moves to the next
-    /// partition, and at teardown.
+    /// tick is on disk before the next cycle. Default `false`: a batch of one
+    /// tick is mostly framing (about 1 KiB around a row of 130 bytes), and
+    /// compression has nothing to work on. Turn it on for a capture that must
+    /// not lose a tick to a kill. With `false`, rows are written when
+    /// `batch_size` fills, when [`flush_interval`](Self::flush_interval) is up,
+    /// when a partitioned sink moves to the next partition, and at teardown;
+    /// a kill loses the rows still pending.
     pub flush_every_tick: bool,
+    /// Write the pending rows once the oldest has waited this long, so a kill
+    /// loses at most this much of a feed too slow to fill a batch. Default one
+    /// second; `None` for no such bound. Measured on the graph's clock. In real
+    /// time the sink wakes itself when the bound falls due, so a feed that has
+    /// gone quiet is still written. In a backtest nothing is waiting on the
+    /// file: overdue rows are written when the next tick finds them, or at
+    /// teardown, and the files come out the same on every run. Not used with
+    /// [`flush_every_tick`](Self::flush_every_tick).
+    ///
+    /// That wake-up is a cycle of the graph like any other. A real-time run
+    /// counted in cycles (`RunFor::Cycles`) spends one on it, and a run that
+    /// would otherwise end with nothing left to do lasts until the pending rows
+    /// are written. `None` or `flush_every_tick` gives neither.
+    pub flush_interval: Option<Duration>,
     /// Name of the leading graph-time column, a nanosecond `Timestamp` with no
     /// time zone; `None` writes `T`'s columns only. Default `Some("time")`,
     /// matching the csv sink's leading `time` column.
@@ -217,15 +382,28 @@ pub struct ArrowWriteOptions {
     /// directory. Default `data.arrows`. Keep the `.arrows` extension if the
     /// tree is to be read back with [`arrow_read`].
     pub file_name: String,
+    /// The codec for every batch. Default [`ArrowCompression::Uncompressed`].
+    pub compression: ArrowCompression,
+    /// Give every run its own files instead of truncating what is there: the
+    /// sink writes `data.000001.arrows`, the run after it
+    /// `data.000002.arrows`, and so on, for a single file and inside each
+    /// partition alike. Default `false`. Turn it on for a capture that will be
+    /// restarted — see the [module docs](self#surviving-a-restart). Each file
+    /// also records when its recorder was running, for [`arrow_segments`] and
+    /// [`arrow_read_capture`]; that needs a [`time_column`](Self::time_column).
+    pub segments: bool,
 }
 
 impl Default for ArrowWriteOptions {
     fn default() -> Self {
         Self {
             batch_size: 1024,
-            flush_every_tick: true,
+            flush_every_tick: false,
+            flush_interval: Some(Duration::from_secs(1)),
             time_column: Some("time".to_owned()),
             file_name: format!("data.{EXTENSION}"),
+            compression: ArrowCompression::default(),
+            segments: false,
         }
     }
 }
@@ -285,23 +463,272 @@ where
     F: Fn(&T) -> NanoTime + Send + 'static,
 {
     let files = columnar::input_files(path.as_ref(), EXTENSION, "arrow_read")?;
+    let skip_headerless = path.as_ref().is_dir();
     columnar::replay_batch_files(
         g,
         "arrow_read",
         files,
-        open_stream,
+        move |path: &Path| open_stream(path, skip_headerless, false, None),
         get_time,
         options.buffer_size,
     )
 }
 
 /// Open one file and read its schema message. Reads no record batch.
-fn open_stream(path: &Path) -> Result<StreamReader<BufReader<File>>> {
+///
+/// With `skip_headerless`, a file whose writer died before its schema message
+/// was out reads as a file with no rows, which is what it is. That is for files
+/// found in a directory, where one unlucky start should not make every other
+/// file unreadable; a file named by the caller is an error. `projection` names
+/// the columns to decode, by index; `None` is all of them.
+///
+/// `complete` says the file is known to be whole — a segment whose marker
+/// vouches for its size. Nothing about such a file is excused as a writer
+/// killed part-way: a short header or a short batch is an error.
+fn open_stream(
+    path: &Path,
+    skip_headerless: bool,
+    complete: bool,
+    projection: Option<Vec<usize>>,
+) -> Result<IpcBatches> {
     let display = path.display();
     let file = File::open(path).with_context(|| format!("arrow_read: failed to open {display}"))?;
-    StreamReader::try_new_buffered(file, None).with_context(|| {
-        format!("arrow_read: failed to read the Arrow IPC stream header of {display}")
+    let len = file
+        .metadata()
+        .with_context(|| format!("arrow_read: failed to read {display}"))?
+        .len();
+    let reader = match StreamReader::try_new_buffered(EofProbe::new(file), projection) {
+        Ok(reader) => Some(reader),
+        Err(e) => {
+            let cut_short = skip_headerless
+                && !complete
+                && ends_inside_header(path, len)?
+                && !whole_message_after(path, 0, len)?;
+            if !cut_short {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "arrow_read: failed to read the Arrow IPC stream header of {display}"
+                )));
+            }
+            log::warn!(
+                "arrow_read: {display} ends before its schema message does, so it holds no rows \
+                 (its writer was killed as it started); skipping it"
+            );
+            None
+        }
+    };
+    Ok(IpcBatches {
+        path: path.to_path_buf(),
+        reader,
+        len,
+        complete,
+        done: false,
     })
+}
+
+/// Whether a file is the start of an Arrow IPC stream and nothing more: empty,
+/// or cut off within the first message (a continuation marker, a length, and
+/// that many bytes).
+///
+/// Judged on the file's first `file_len` bytes, its length when the failed read
+/// opened it, and not on what it holds now: a recorder that is still running
+/// may have finished the header since, and that is no damage.
+fn ends_inside_header(path: &Path, file_len: u64) -> Result<bool> {
+    const MARKER: [u8; 4] = [0xff; 4];
+    let context = || format!("arrow_read: failed to read {}", path.display());
+    let file = File::open(path).with_context(context)?.take(file_len);
+    let mut head = Vec::new();
+    file.take(8).read_to_end(&mut head).with_context(context)?;
+    let marker = &head[..head.len().min(4)];
+    if *marker != MARKER[..marker.len()] {
+        return Ok(false);
+    }
+    Ok(match head[marker.len()..].try_into() {
+        Ok(len) => file_len < 8 + u64::from(u32::from_le_bytes(len)),
+        Err(_) => true,
+    })
+}
+
+/// Whether a whole record-batch message sits somewhere after the message that
+/// starts at `from`, within the file's first `upto` bytes.
+///
+/// This is what tells a damaged length from a file cut short. Both make a
+/// message claim more bytes than the file has, and a read of it runs into the
+/// end of the file either way. But a writer that was killed wrote nothing after
+/// the message it died in, so a whole message further on means the bytes are
+/// there and the length is wrong.
+///
+/// A message is a continuation marker, a length, that many bytes of flatbuffer
+/// and the body the flatbuffer declares, all on an 8-byte boundary. A candidate
+/// counts only if its flatbuffer verifies and its body fits in the file, which
+/// row data does not do by accident. Only run when a read has already failed.
+///
+/// `upto` is as far as the failed read saw. The file may be longer by now: a
+/// recorder that is still running finishes the batch the read ran out in and
+/// writes the next, and scanning those would call a healthy capture damaged.
+fn whole_message_after(path: &Path, from: u64, upto: u64) -> Result<bool> {
+    let context = || format!("arrow_read: failed to read {}", path.display());
+    let mut file = File::open(path).with_context(context)?;
+    let begin = from.saturating_add(8);
+    file.seek(SeekFrom::Start(begin)).with_context(context)?;
+    let mut rest = Vec::new();
+    file.take(upto.saturating_sub(begin))
+        .read_to_end(&mut rest)
+        .with_context(context)?;
+    let mut at = 0;
+    while at + 8 <= rest.len() {
+        if is_whole_message(&rest[at..]) {
+            return Ok(true);
+        }
+        at += 8;
+    }
+    Ok(false)
+}
+
+/// Whether `bytes` begins with a whole record-batch or dictionary message.
+fn is_whole_message(bytes: &[u8]) -> bool {
+    let Some((head, rest)) = bytes.split_first_chunk::<8>() else {
+        return false;
+    };
+    if head[..4] != [0xff; 4] {
+        return false;
+    }
+    let meta_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    if meta_len == 0 || meta_len > rest.len() {
+        return false;
+    }
+    let Ok(message) = arrow_ipc::root_as_message(&rest[..meta_len]) else {
+        return false;
+    };
+    let is_batch = matches!(
+        message.header_type(),
+        arrow_ipc::MessageHeader::RecordBatch | arrow_ipc::MessageHeader::DictionaryBatch
+    );
+    let body = u64::try_from(message.bodyLength()).unwrap_or(u64::MAX);
+    is_batch && body <= (rest.len() - meta_len) as u64
+}
+
+/// A file that counts what is read from it and remembers whether a read ran
+/// into its end.
+struct EofProbe {
+    file: File,
+    read: u64,
+    hit_eof: bool,
+}
+
+impl EofProbe {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            read: 0,
+            hit_eof: false,
+        }
+    }
+}
+
+impl Read for EofProbe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.read += n as u64;
+        self.hit_eof |= n == 0 && !buf.is_empty();
+        Ok(n)
+    }
+}
+
+/// The batches of one `.arrows` file, ending at the last **complete** one.
+///
+/// `arrow-ipc` takes end-of-file between two messages as end of stream, but
+/// end-of-file inside one is an error. A writer killed part-way through a batch
+/// leaves exactly that, and it is no reason to refuse the rows before it, so
+/// here it ends the stream too, with a warning.
+///
+/// Damage is not that, and stays an error. Three things tell them apart:
+///
+/// - a batch that fails with all its bytes present is damaged;
+/// - a batch that runs past the end of the file is damaged if a whole message
+///   sits after it ([`whole_message_after`]), and if the file is known to be
+///   whole (`complete`);
+/// - a stream that ends before the file does — a zeroed tail reads as an
+///   end-of-stream marker — has lost what followed.
+///
+/// What cannot be told apart is damage to the length of the *last* batch of a
+/// file nothing vouches for: that reads as a batch cut short.
+struct IpcBatches {
+    path: PathBuf,
+    /// `None` for a file that ends before its schema message does.
+    reader: Option<StreamReader<BufReader<EofProbe>>>,
+    /// The file's length when it was opened.
+    len: u64,
+    /// The file is known to be whole; see [`open_stream`].
+    complete: bool,
+    done: bool,
+}
+
+impl IpcBatches {
+    /// The file's schema; `None` for a file that ends inside it.
+    fn schema(&self) -> Option<SchemaRef> {
+        self.reader.as_ref().map(StreamReader::schema)
+    }
+}
+
+/// How far into the file the reader has consumed.
+fn consumed(reader: &StreamReader<BufReader<EofProbe>>) -> u64 {
+    let buffered = reader.get_ref();
+    buffered.get_ref().read - buffered.buffer().len() as u64
+}
+
+impl Iterator for IpcBatches {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let reader = self.reader.as_mut()?;
+        let display = self.path.display();
+        let start = consumed(reader);
+        let damaged = |why: String| Some(Err(ArrowError::IpcError(why)));
+        match reader.next() {
+            Some(Ok(batch)) => Some(Ok(batch)),
+            None => {
+                self.done = true;
+                let end = consumed(reader);
+                if end < self.len {
+                    return damaged(format!(
+                        "the stream ends at byte {end} of {}, with {} bytes after it",
+                        self.len,
+                        self.len - end
+                    ));
+                }
+                None
+            }
+            Some(Err(e)) if reader.get_ref().get_ref().hit_eof => {
+                self.done = true;
+                if self.complete {
+                    return damaged(format!(
+                        "a record batch at byte {start} runs past the end of a file that was \
+                         closed whole: {e}"
+                    ));
+                }
+                let seen = reader.get_ref().get_ref().read;
+                match whole_message_after(&self.path, start, seen) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return damaged(format!(
+                            "a record batch at byte {start} claims more bytes than the file \
+                             has, and there are whole batches after it: {e}"
+                        ));
+                    }
+                    Err(scan) => return damaged(format!("{scan:#}: {e}")),
+                }
+                log::warn!(
+                    "arrow_read: {display} ends part-way through a record batch, which is dropped \
+                     (its writer was killed, or is still writing): {e}"
+                );
+                None
+            }
+            Some(Err(e)) => Some(Err(e)),
+        }
+    }
 }
 
 /// An Arrow IPC stream file sink — the outbound counterpart of [`arrow_read`].
@@ -309,8 +736,8 @@ fn open_stream(path: &Path) -> Result<StreamReader<BufReader<File>>> {
 /// An extension trait on `Stream<Burst<T>>` — and, for convenience, `Stream<T>`
 /// (each value auto-wrapped into a one-element burst) — so `use`ing it enables
 /// `stream.arrow_write(path)` chaining. Each emitted burst appends every record
-/// as one `(time, record)` row; rows are written as record batches and flushed
-/// per tick by default (see [`ArrowWriteOptions`]), and the file is finished at
+/// as one `(time, record)` row; rows are written as record batches, a batch at
+/// least once a second by default (see [`ArrowWriteOptions`]), and the file is finished at
 /// teardown. An I/O or serialization error aborts the run with context.
 ///
 /// The two plain methods are provided; an implementor writes the two
@@ -318,7 +745,7 @@ fn open_stream(path: &Path) -> Result<StreamReader<BufReader<File>>> {
 pub trait ArrowSinkOps<T> {
     /// Write each record to `path` as a `(time, record)` row with the default
     /// [`ArrowWriteOptions`], **truncating** the file first (created if
-    /// absent). Returns the sink `Stream<()>`.
+    /// absent) unless [`segments`](ArrowWriteOptions::segments) is set. Returns the sink `Stream<()>`.
     ///
     /// # Errors
     ///
@@ -329,7 +756,8 @@ pub trait ArrowSinkOps<T> {
 
     /// Like [`arrow_write`](Self::arrow_write), with explicit options.
     /// [`file_name`](ArrowWriteOptions::file_name) is ignored: `path` is the
-    /// file.
+    /// file, or with [`segments`](ArrowWriteOptions::segments) the name the
+    /// numbered files are made from, in a directory created if absent.
     ///
     /// # Errors
     ///
@@ -390,12 +818,13 @@ where
         path: impl AsRef<Path>,
         options: ArrowWriteOptions,
     ) -> Result<Stream<()>> {
+        let ipc = options.compression.ipc_options()?;
         columnar::wire_batch_sink::<T, IpcFile>(
             self,
             "arrow_write",
             SinkTarget::File(path.as_ref().to_path_buf()),
             sink_config(options),
-            (),
+            ipc,
         )
     }
 
@@ -405,6 +834,7 @@ where
         partition: TimePartition,
         options: ArrowWriteOptions,
     ) -> Result<Stream<()>> {
+        let ipc = options.compression.ipc_options()?;
         let file_name = options.file_name.clone();
         columnar::wire_batch_sink::<T, IpcFile>(
             self,
@@ -415,7 +845,7 @@ where
                 file_name,
             },
             sink_config(options),
-            (),
+            ipc,
         )
     }
 }
@@ -452,13 +882,15 @@ where
 }
 
 /// The columnar core's format-independent half of [`ArrowWriteOptions`]
-/// (`file_name` travels in the partitioned [`SinkTarget`]). The IPC writer
-/// itself takes no options.
+/// (`file_name` travels in the partitioned [`SinkTarget`], `compression` in the
+/// writer's [`IpcWriteOptions`]).
 fn sink_config(options: ArrowWriteOptions) -> SinkConfig {
     SinkConfig {
         batch_size: options.batch_size,
         time_column: options.time_column,
         flush_every_tick: options.flush_every_tick,
+        flush_interval: options.flush_interval,
+        segments: options.segments,
     }
 }
 
@@ -470,11 +902,11 @@ struct IpcFile {
 }
 
 impl BatchFileWriter for IpcFile {
-    type Options = ();
+    type Options = IpcWriteOptions;
 
-    fn create(path: &Path, schema: &SchemaRef, _options: &()) -> Result<Self> {
-        let file = File::create(path)?;
-        let mut writer = StreamWriter::try_new_buffered(file, schema)?;
+    fn create(file: File, schema: &SchemaRef, options: &IpcWriteOptions) -> Result<Self> {
+        let mut writer =
+            StreamWriter::try_new_with_options(BufWriter::new(file), schema, options.clone())?;
         // The schema message on disk now: a sink that never sees a row still
         // leaves a valid, empty stream behind.
         writer.flush()?;
@@ -508,8 +940,11 @@ mod tests {
     fn write_defaults_are_pinned() {
         let d = ArrowWriteOptions::default();
         assert_eq!(d.batch_size, 1024);
-        assert!(d.flush_every_tick);
+        assert!(!d.flush_every_tick);
+        assert_eq!(d.flush_interval, Some(Duration::from_secs(1)));
         assert_eq!(d.time_column.as_deref(), Some("time"));
         assert_eq!(d.file_name, "data.arrows");
+        assert_eq!(d.compression, ArrowCompression::Uncompressed);
+        assert!(!d.segments);
     }
 }
