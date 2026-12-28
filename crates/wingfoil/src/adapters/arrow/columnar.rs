@@ -39,8 +39,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_arrow::ArrayBuilder;
 use serde_arrow::schema::{SchemaLike, TracingOptions};
-use wingfoil::NanoTime;
+use wingfoil::{NanoTime, RunMode};
 
+use super::capture;
 use crate::Burst;
 use crate::async_source::{RunParams, produce_async};
 use crate::fluent::{GraphBuilder, Stream, StreamOps};
@@ -333,7 +334,8 @@ pub(crate) struct SinkConfig {
     /// than only when `batch_size` fills (and at teardown).
     pub(crate) flush_every_tick: bool,
     /// Never open a file that exists: every run, and every partition it
-    /// reaches, writes a new numbered one beside it. See [`create_segment`].
+    /// reaches, writes a new numbered one beside it (see [`create_segment`]) and
+    /// records when it was written (see [`capture`]). Needs a `time_column`.
     pub(crate) segments: bool,
 }
 
@@ -370,8 +372,19 @@ where
         open: None,
         router: None,
         flush_every_tick: config.flush_every_tick,
-        segments: config.segments,
+        segment: None,
     };
+    if config.segments {
+        let time_column = config.time_column.clone().with_context(|| {
+            format!("{adapter}: `segments` needs a time column (`time_column` is `None`)")
+        })?;
+        sink.segment = Some(Segment {
+            time_column,
+            start: NanoTime::ZERO,
+            last_row: None,
+            failed: false,
+        });
+    }
     let mut single = None;
     match target {
         SinkTarget::File(path) if config.segments => {
@@ -418,7 +431,15 @@ where
             (),
             || (),
             |_, _, _: &(), _| Ok(Tick::<()>::Quiet),
-            move |_, _, _| state.borrow_mut().end_run(),
+            move |_, _, ctx| {
+                let end = match ctx.run_mode() {
+                    // The last cycle may be long past on a quiet feed; the
+                    // recorder was still there.
+                    RunMode::RealTime => ctx.time().max(NanoTime::now()),
+                    RunMode::HistoricalFrom(_) => ctx.time(),
+                };
+                state.borrow_mut().end_run(end)
+            },
         );
         b.compose_spawn_at_start(run.index(), move |_run_mode, _run_for, start| {
             at_start.borrow_mut().begin_run(start, single.clone())?;
@@ -455,7 +476,17 @@ struct BatchSink<T, W: BatchFileWriter> {
     /// `None` for a single-file sink.
     router: Option<Router>,
     flush_every_tick: bool,
-    segments: bool,
+    /// `None` for a sink that truncates.
+    segment: Option<Segment>,
+}
+
+/// What a segmented sink knows about the segment it is writing.
+struct Segment {
+    time_column: String,
+    start: NanoTime,
+    last_row: Option<NanoTime>,
+    /// A write failed, so the file may be missing rows: do not mark it closed.
+    failed: bool,
 }
 
 impl<T, W> BatchSink<T, W>
@@ -465,13 +496,16 @@ where
 {
     fn open_file(&mut self, path: PathBuf) -> Result<()> {
         let context = || format!("{}: failed to create {}", self.adapter, path.display());
-        let (path, file) = if self.segments {
-            create_segment(&path).with_context(context)?
+        let (path, file, schema) = if let Some(segment) = &self.segment {
+            let (path, file) = create_segment(&path).with_context(context)?;
+            let schema =
+                capture::segment_schema(self.batch.schema(), &segment.time_column, segment.start);
+            (path, file, schema)
         } else {
             let file = File::create(&path).with_context(context)?;
-            (path, file)
+            (path, file, self.batch.schema().clone())
         };
-        let writer = W::create(file, self.batch.schema(), &self.options)
+        let writer = W::create(file, &schema, &self.options)
             .with_context(|| format!("{}: failed to create {}", self.adapter, path.display()))?;
         self.open = Some(OpenFile { path, writer });
         Ok(())
@@ -480,25 +514,60 @@ where
     /// Segmented sinks: open this run's first file — `single`, or the partition
     /// the run starts in.
     fn begin_run(&mut self, start: NanoTime, single: Option<PathBuf>) -> Result<()> {
+        self.begin_segment(start);
         match single {
             Some(path) => self.open_file(path),
             None => self.route(start),
         }
     }
 
-    /// Segmented sinks: finish this run's last file. The next run of the same
-    /// graph, if there is one, starts a new one.
-    fn end_run(&mut self) -> Result<()> {
+    /// Segmented sinks: finish this run's last file, the run having lasted until
+    /// `end`. The next run of the same graph, if there is one, starts a new one.
+    fn end_run(&mut self, end: NanoTime) -> Result<()> {
         if let Some(router) = &mut self.router {
             router.current = None;
         }
-        self.close_file()
+        self.close_segment(end)
+    }
+
+    /// The file about to be opened covers the time from `start`. Nothing to do
+    /// for a sink that truncates.
+    fn begin_segment(&mut self, start: NanoTime) {
+        if let Some(segment) = &mut self.segment {
+            segment.start = start;
+            segment.last_row = None;
+            segment.failed = false;
+        }
+    }
+
+    /// Finish the open file and, for a segmented sink that lost nothing, record
+    /// that it covers the time until `end`.
+    fn close_segment(&mut self, end: NanoTime) -> Result<()> {
+        let path = self.open.as_ref().map(|file| file.path.clone());
+        self.close_file()?;
+        if let (Some(path), Some(segment)) = (path, &self.segment)
+            && !segment.failed
+        {
+            capture::mark_closed(&path, segment.last_row, end.max(segment.start)).with_context(
+                || format!("{}: failed to mark {} closed", self.adapter, path.display()),
+            )?;
+        }
+        Ok(())
     }
 
     fn on_tick(&mut self, time: NanoTime, burst: &Burst<T>) -> Result<()> {
         if burst.is_empty() {
             return Ok(());
         }
+        let written = self.write_burst(time, burst);
+        if let Some(segment) = &mut self.segment {
+            segment.last_row = Some(time);
+            segment.failed |= written.is_err();
+        }
+        written
+    }
+
+    fn write_burst(&mut self, time: NanoTime, burst: &Burst<T>) -> Result<()> {
         self.route(time)?;
         for record in burst.iter() {
             let full = self.batch.push(time, record).with_context(|| {
@@ -527,7 +596,8 @@ where
         }
         let dir = router.root.join(key.relative_dir());
         let path = dir.join(&router.file_name);
-        self.close_file()?;
+        self.close_segment(time)?;
+        self.begin_segment(time);
         std::fs::create_dir_all(&dir).with_context(|| {
             format!(
                 "{}: failed to create partition {}",
@@ -682,12 +752,31 @@ fn walk(dir: &Path, extension: &str, adapter: &str, out: &mut Vec<PathBuf>) -> R
     Ok(())
 }
 
+/// Where a replayed row's time comes from.
+pub(crate) enum RowTime<F> {
+    /// The caller's function of the record.
+    Record(F),
+    /// The file's own time column, by name; the record need not name it.
+    Column(String),
+}
+
+/// The values of a batch's nanosecond time column.
+pub(crate) fn column_times<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a [i64]> {
+    batch
+        .column_by_name(name)
+        .and_then(|c| c.as_any().downcast_ref::<TimestampNanosecondArray>())
+        .map(|times| times.values().as_ref())
+        .with_context(|| format!("no nanosecond time column `{name}`"))
+}
+
 /// One file being replayed: its batch reader and the rows of the batch it is
 /// draining.
 struct Cursor<T, R> {
     path: PathBuf,
     reader: R,
     rows: std::vec::IntoIter<T>,
+    /// One per row under [`RowTime::Column`]; empty otherwise.
+    times: std::vec::IntoIter<i64>,
 }
 
 impl<T, R> Cursor<T, R>
@@ -695,12 +784,23 @@ where
     T: DeserializeOwned,
     R: Iterator<Item = std::result::Result<RecordBatch, ArrowError>>,
 {
-    /// The file's next row, decoding the next batch when the current one is
-    /// drained; `None` at end of file.
-    fn next_row(&mut self, adapter: &str) -> Result<Option<T>> {
+    /// The file's next row and its time, decoding the next batch when the
+    /// current one is drained; `None` at end of file.
+    fn next_row<F: Fn(&T) -> NanoTime>(
+        &mut self,
+        adapter: &str,
+        time: &RowTime<F>,
+    ) -> Result<Option<(NanoTime, T)>> {
         loop {
             if let Some(row) = self.rows.next() {
-                return Ok(Some(row));
+                let at = match time {
+                    RowTime::Record(get_time) => get_time(&row),
+                    RowTime::Column(_) => {
+                        let nanos = self.times.next();
+                        NanoTime::new(nanos.expect("invariant: one time per row") as u64)
+                    }
+                };
+                return Ok(Some((at, row)));
             }
             let Some(batch) = self.reader.next() else {
                 return Ok(None);
@@ -709,6 +809,12 @@ where
             let batch = batch.with_context(|| {
                 format!("{adapter}: failed to decode a record batch from {display}")
             })?;
+            if let RowTime::Column(name) = time {
+                self.times = column_times(&batch, name)
+                    .with_context(|| format!("{adapter}: reading {display}"))?
+                    .to_vec()
+                    .into_iter();
+            }
             self.rows = serde_arrow::from_record_batch::<Vec<T>>(&batch)
                 .with_context(|| format!("{adapter}: failed to deserialize rows from {display}"))?
                 .into_iter();
@@ -716,9 +822,9 @@ where
     }
 }
 
-/// The open files of one group, each with its next row (`None` once drained)
-/// stamped with its time.
-struct Merge<T, R> {
+/// The open files of one group, each with its next row (`None` until primed)
+/// stamped with its time. A drained file is dropped, which closes it.
+pub(crate) struct Merge<T, R> {
     cursors: Vec<Cursor<T, R>>,
     heads: Vec<Option<(NanoTime, T)>>,
 }
@@ -728,63 +834,105 @@ where
     T: DeserializeOwned,
     R: Iterator<Item = std::result::Result<RecordBatch, ArrowError>>,
 {
+    pub(crate) fn empty() -> Self {
+        Self {
+            cursors: Vec::new(),
+            heads: Vec::new(),
+        }
+    }
+
     fn open<O>(paths: Vec<PathBuf>, open: &O) -> Result<Self>
     where
         O: Fn(&Path) -> Result<R>,
     {
-        let cursors = paths
-            .into_iter()
-            .map(|path| {
-                open(&path).map(|reader| Cursor {
-                    path,
-                    reader,
-                    rows: Vec::new().into_iter(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let heads = cursors.iter().map(|_| None).collect();
-        Ok(Self { cursors, heads })
+        let mut merge = Self::empty();
+        for path in paths {
+            merge.push(path, open)?;
+        }
+        Ok(merge)
+    }
+
+    fn push<O>(&mut self, path: PathBuf, open: &O) -> Result<()>
+    where
+        O: Fn(&Path) -> Result<R>,
+    {
+        self.cursors.push(Cursor {
+            reader: open(&path)?,
+            path,
+            rows: Vec::new().into_iter(),
+            times: Vec::new().into_iter(),
+        });
+        self.heads.push(None);
+        Ok(())
+    }
+
+    /// Open one more file and read its first row.
+    pub(crate) fn add<O, F>(
+        &mut self,
+        path: PathBuf,
+        open: &O,
+        adapter: &str,
+        time: &RowTime<F>,
+    ) -> Result<()>
+    where
+        O: Fn(&Path) -> Result<R>,
+        F: Fn(&T) -> NanoTime,
+    {
+        self.push(path, open)?;
+        self.advance(self.cursors.len() - 1, adapter, time)
     }
 
     /// Read every file's first row (a decode error surfaces here, on the
     /// producer task, not at wiring).
-    fn prime<F: Fn(&T) -> NanoTime>(&mut self, adapter: &str, get_time: &F) -> Result<()> {
-        for i in 0..self.cursors.len() {
-            self.advance(i, adapter, get_time)?;
+    fn prime<F: Fn(&T) -> NanoTime>(&mut self, adapter: &str, time: &RowTime<F>) -> Result<()> {
+        for i in (0..self.cursors.len()).rev() {
+            self.advance(i, adapter, time)?;
         }
         Ok(())
     }
 
+    /// Read file `i`'s next row, dropping the file if there is none.
     fn advance<F: Fn(&T) -> NanoTime>(
         &mut self,
         i: usize,
         adapter: &str,
-        get_time: &F,
+        time: &RowTime<F>,
     ) -> Result<()> {
-        self.heads[i] = self.cursors[i]
-            .next_row(adapter)?
-            .map(|row| (get_time(&row), row));
+        self.heads[i] = self.cursors[i].next_row(adapter, time)?;
+        if self.heads[i].is_none() {
+            self.cursors.remove(i);
+            self.heads.remove(i);
+        }
         Ok(())
     }
 
-    /// The earliest pending row across the group — on a tie, the file that
-    /// sorts first — or `None` when every file is drained.
-    fn next<F: Fn(&T) -> NanoTime>(
-        &mut self,
-        adapter: &str,
-        get_time: &F,
-    ) -> Result<Option<(NanoTime, T)>> {
-        let earliest = self
-            .heads
+    /// The earliest pending row's time and file — on a tie, the file that was
+    /// added first.
+    fn earliest(&self) -> Option<(NanoTime, usize)> {
+        self.heads
             .iter()
             .enumerate()
             .filter_map(|(i, head)| head.as_ref().map(|(time, _)| (*time, i)))
-            .min();
-        let Some((_, i)) = earliest else {
+            .min()
+    }
+
+    /// The time of the row [`next`](Self::next) would return.
+    pub(crate) fn next_time(&self) -> Option<NanoTime> {
+        self.earliest().map(|(time, _)| time)
+    }
+
+    /// The earliest pending row across the group, or `None` when every file is
+    /// drained.
+    pub(crate) fn next<F: Fn(&T) -> NanoTime>(
+        &mut self,
+        adapter: &str,
+        time: &RowTime<F>,
+    ) -> Result<Option<(NanoTime, T)>> {
+        let Some((_, i)) = self.earliest() else {
             return Ok(None);
         };
         let head = self.heads[i].take();
-        self.advance(i, adapter, get_time)?;
+        self.advance(i, adapter, time)?;
         Ok(head)
     }
 }
@@ -827,18 +975,19 @@ where
         .next()
         .expect("invariant: input_files never returns an empty list");
     let first = Merge::open(first, &open)?;
+    let time = RowTime::Record(get_time);
     produce_async(
         g,
         move |_p: RunParams| async move {
             Ok(async_stream::stream! {
                 let mut current = Some(first);
                 while let Some(mut merge) = current.take() {
-                    if let Err(e) = merge.prime(adapter, &get_time) {
+                    if let Err(e) = merge.prime(adapter, &time) {
                         yield Err(e);
                         return;
                     }
                     loop {
-                        match merge.next(adapter, &get_time) {
+                        match merge.next(adapter, &time) {
                             Ok(Some(row)) => yield Ok(row),
                             Ok(None) => break,
                             Err(e) => {

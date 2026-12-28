@@ -16,10 +16,10 @@ source swapped:
 
 The [`arrow`](../arrow/) sink is the one to capture with. It puts every tick on
 disk as it happens, and a file cut off by a crash still reads back to its last
-complete batch (a tick, unless one tick holds more than `batch_size` rows). For a long-running capture use `arrow_write_partitioned`, which
-rolls to a new file by hour or day, and give each run its own
-`ArrowWriteOptions::file_name` so that a restart does not overwrite the hour it
-restarted in.
+complete batch (a tick, unless one tick holds more than `batch_size` rows). This
+example captures one short session to one file; see
+[Long-running captures](#long-running-captures) for one that has to survive
+restarts.
 
 **No service to start.** The example runs its own WebSocket server in-process,
 which publishes three made-up prices, hangs up, and publishes three more to the
@@ -88,6 +88,52 @@ it arrived. Two things are outside it:
 
 `Row` holds text frames only, which is all this feed sends. A feed with binary
 frames needs a bytes column, or its binary frames replay as empty text.
+
+## Long-running captures
+
+`arrow_write` **truncates** the file it opens, so a recorder that is restarted
+destroys what it had. For a capture of days, partition it and turn on
+`segments`, which gives every run its own numbered files:
+
+```rust
+let _capture = rows.arrow_write_partitioned_with_options(
+    "captures/prices",
+    TimePartition::Hour,
+    ArrowWriteOptions { segments: true, ..Default::default() },
+)?;
+```
+
+`arrow_read("captures/prices", ..)` replays all of it as one stream, in time
+order. But the rows alone do not say whether the feed was quiet at some point or
+the recorder was down, and a backtest should not mistake the second for the
+first. `arrow_read_capture` replays the same rows with the recorder's starts and
+stops among them, and the natural thing to do with a stop is to treat it as the
+connection dropping:
+
+```rust
+let items = arrow_read_capture::<CapturedRow>(&g, "captures/prices", ArrowReadOptions::default())?
+    .map(|burst| {
+        burst
+            .iter()
+            .filter_map(|item| match item {
+                CaptureItem::Row(row) => Some(row.item()),
+                CaptureItem::Stopped { .. } => Some(WsItem::Status(WsStatus::Disconnected)),
+                // The capture goes on to say when the new run connected.
+                CaptureItem::Started => None,
+            })
+            .collect::<Burst<WsItem>>()
+    });
+let replayed = wire(&items);
+```
+
+After a kill the gap is known to start no earlier than the last row, because a
+killed recorder cannot say more; `Stopped { clean: false }` marks those.
+
+A file of one-row batches is large, with about a kilobyte of framing on every
+row, and compressing it does not help much. With `flush_every_tick: false`, a
+`batch_size` of as many rows as a crash may cost, and `ArrowCompression::Zstd`
+(feature `arrow-zstd`), the same rows take a small fraction of the space. The
+[adapter docs](../../../src/adapters/arrow/mod.rs) have the measurements.
 
 ## Output
 

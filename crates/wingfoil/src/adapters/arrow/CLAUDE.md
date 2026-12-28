@@ -22,6 +22,8 @@ adapters/
                         #   trace_fields, BatchBuilder, TimePartition +
                         #   PartitionKey, BatchFileWriter, wire_batch_sink,
                         #   input_files, replay_batch_files
+  arrow/capture.rs      # segments: start/closed records, arrow_segments,
+                        #   arrow_read_capture, CaptureItem
   arrow/CLAUDE.md       # this file
 ```
 
@@ -43,6 +45,9 @@ lz4 is not offered (add `arrow-ipc/lz4` and a variant when someone needs it).
 |---|---|---|
 | `arrow_read(g, path, get_time)` | source | `Result<Stream<Burst<T>>>`; `path` is a file or a directory |
 | `arrow_read_with_options(g, path, get_time, ArrowReadOptions)` | source | `buffer_size`, default `Some(1024)` |
+| `arrow_read_capture::<T>(g, path, ArrowReadOptions)` | source | `Result<Stream<Burst<CaptureItem<T>>>>`; segmented captures only; rows stamped from the file's time column, so no `get_time` |
+| `arrow_segments(path)` | function | `Result<Vec<ArrowSegment>>`: `path`, `start`, `last_row`, `closed`, `end()` |
+| `CaptureItem<T>` | enum | `Started` / `Row(T)` / `Stopped { clean }` |
 | `ArrowSinkOps::arrow_write(path)` | sink trait (provided) | on `Stream<Burst<T>>` **and** `Stream<T>` |
 | `ArrowSinkOps::arrow_write_with_options(path, ArrowWriteOptions)` | sink trait (required) | |
 | `ArrowSinkOps::arrow_write_partitioned(root, TimePartition)` | sink trait (provided) | |
@@ -102,6 +107,22 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   `finally` like a truncating sink. `segments` is core config
   (`SinkConfig`), so `parquet` could offer it; it does not, because a killed
   Parquet file has no footer and cannot be read at all.
+- **A segment's start is in its schema metadata, its end in a sidecar**
+  (`_<file>.closed`, temp file + rename). The stream format has nowhere to put
+  something learned after the header, and an end-of-stream marker alone says
+  neither when nor, on a torn file, whether. The sidecar records the segment's
+  length, so it cannot vouch for a file that lost its tail. No sidecar always
+  means "cut off", the conservative reading.
+- **A gap is known only as well as the last row before it.** Killed recorders do
+  not say when. Do not present `last_row` of an unclosed segment as the time of
+  the crash.
+- **Segment times are the graph's clock, not the wall's**: the run's start, the
+  tick that rolled the partition, and at the end `ctx.time()` or, in real time,
+  now (a quiet feed's last cycle can be long past). That is why the closing hook
+  is an op's `stop`, which has a `Ctx`, and not `finally`.
+- **`arrow_read_capture` opens files lazily by start time** and `Merge` drops a
+  drained one, so open files are bounded by overlapping recorders, not by
+  restarts. `arrow_read` on a directory still opens a whole partition at once.
 - **A file cut inside its header is skipped in a directory read**, an error when
   named directly (`open_stream`'s `skip_headerless`).
 - **A decode error can pre-empt the last good group.** The historical receiver
@@ -138,7 +159,8 @@ integration test). Runs in `rust-test.yml`'s `test` job.
 
 ## Python
 
-Not bound yet — follow-up (`/bind-adapter arrow`).
+Not bound yet, any of it — follow-up (`/bind-adapter arrow`), deviation register
+D32.
 
 ## Pre-commit
 

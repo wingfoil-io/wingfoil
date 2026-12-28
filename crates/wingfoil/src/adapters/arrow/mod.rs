@@ -48,6 +48,8 @@
 //!   [`GraphBuilder`] (and [`arrow_read_with_options`] for
 //!   [`ArrowReadOptions`]): deterministic historical replay of an `.arrows`
 //!   file or a directory tree of them, emitting `Stream<Burst<T>>`.
+//!   [`arrow_read_capture`] replays a segmented capture with its recorder's
+//!   starts and stops in the stream.
 //! - **Sink** — the [`ArrowSinkOps`] extension trait on `Stream<Burst<T>>` (and,
 //!   for convenience, `Stream<T>` — each value auto-wrapped into a one-element
 //!   burst), enabled with `use wingfoil::adapters::arrow::ArrowSinkOps;`.
@@ -173,6 +175,41 @@
 //! both there, and a replay delivers both.) Keep one capture to a directory,
 //! because a directory reads back as one stream.
 //!
+//! # Was the feed quiet, or was nobody recording?
+//!
+//! The rows alone cannot say. So a segment also records, on the clock of its
+//! rows, **when its recorder started** (in its schema metadata) and, once
+//! finished, **when it stopped** (in a small marker beside it,
+//! `_data.000001.arrows.closed`, renamed into place whole). A segment without a
+//! marker was cut off: its recorder was running at the last row and for some
+//! unknown time after. A failed write leaves no marker either. A run aborted by
+//! something else does, because the sink still shut down in order.
+//!
+//! - [`arrow_segments`] lists a capture's segments with those times.
+//! - [`arrow_read_capture`] replays the capture with the recorder's starts and
+//!   stops in the stream: a [`CaptureItem`] is a row, `Started`, or
+//!   `Stopped { clean }`. They are in-band, like the status items of
+//!   [`ws_items`](crate::adapters::ws), so a graph sees them in order with the
+//!   rows, and can treat a stop exactly as it would treat losing its feed.
+//!
+//! What is *not* knowable is how long a killed recorder outlived its last row,
+//! so a gap after a kill is reported from that row and may be shorter than it
+//! looks. On a feed that can be silent for long, merge a slow `ticker` into the
+//! captured stream as a row of its own: every tick then bounds it.
+//!
+//! ## After a hard kill
+//!
+//! | Killed | What is left |
+//! |---|---|
+//! | before the first file's schema message is out | nothing usable; the file is skipped, and that run is not known to have happened |
+//! | between ticks | every row, with the default per-tick flush |
+//! | during a tick | every earlier tick; the batch being written is dropped on read |
+//! | with rows pending (`flush_every_tick: false`) | all but the pending rows, fewer than `batch_size` of them |
+//! | while finishing | every row; if the marker was not out, the segment reads as cut off |
+//!
+//! That is a *process* dying. Nothing is `fsync`ed, so a power cut or kernel
+//! crash can also lose what the OS had not written back.
+//!
 //! # Compression
 //!
 //! Off by default. With the `arrow-zstd` cargo feature,
@@ -199,6 +236,7 @@
 //! cost; or capture per tick, uncompressed, and compact afterwards, which is a
 //! graph: `arrow_read(capture)` into a compressed, batched sink.
 
+mod capture;
 pub(crate) mod columnar;
 
 use std::fs::File;
@@ -217,6 +255,7 @@ use wingfoil::NanoTime;
 use crate::fluent::{GraphBuilder, Stream, StreamOps};
 use crate::{Burst, burst};
 
+pub use capture::{ArrowSegment, CaptureItem, arrow_read_capture, arrow_segments};
 pub use columnar::TimePartition;
 use columnar::{BatchFileWriter, SinkConfig, SinkTarget};
 
@@ -303,7 +342,9 @@ pub struct ArrowWriteOptions {
     /// sink writes `data.000001.arrows`, the run after it
     /// `data.000002.arrows`, and so on, for a single file and inside each
     /// partition alike. Default `false`. Turn it on for a capture that will be
-    /// restarted — see the [module docs](self#surviving-a-restart).
+    /// restarted — see the [module docs](self#surviving-a-restart). Each file
+    /// also records when its recorder was running, for [`arrow_segments`] and
+    /// [`arrow_read_capture`]; that needs a [`time_column`](Self::time_column).
     pub segments: bool,
 }
 
@@ -380,7 +421,7 @@ where
         g,
         "arrow_read",
         files,
-        move |path: &Path| open_stream(path, skip_headerless),
+        move |path: &Path| open_stream(path, skip_headerless, None),
         get_time,
         options.buffer_size,
     )
@@ -391,11 +432,16 @@ where
 /// With `skip_headerless`, a file whose writer died before its schema message
 /// was out reads as a file with no rows, which is what it is. That is for files
 /// found in a directory, where one unlucky start should not make every other
-/// file unreadable; a file named by the caller is an error.
-fn open_stream(path: &Path, skip_headerless: bool) -> Result<IpcBatches> {
+/// file unreadable; a file named by the caller is an error. `projection` names
+/// the columns to decode, by index; `None` is all of them.
+fn open_stream(
+    path: &Path,
+    skip_headerless: bool,
+    projection: Option<Vec<usize>>,
+) -> Result<IpcBatches> {
     let display = path.display();
     let file = File::open(path).with_context(|| format!("arrow_read: failed to open {display}"))?;
-    let reader = match StreamReader::try_new_buffered(EofProbe::new(file), None) {
+    let reader = match StreamReader::try_new_buffered(EofProbe::new(file), projection) {
         Ok(reader) => Some(reader),
         Err(e) => {
             if !(skip_headerless && ends_inside_header(path)?) {
@@ -471,6 +517,13 @@ struct IpcBatches {
     path: PathBuf,
     /// `None` for a file that ends before its schema message does.
     reader: Option<StreamReader<BufReader<EofProbe>>>,
+}
+
+impl IpcBatches {
+    /// The file's schema; `None` for a file that ends inside it.
+    fn schema(&self) -> Option<SchemaRef> {
+        self.reader.as_ref().map(StreamReader::schema)
+    }
 }
 
 impl Iterator for IpcBatches {

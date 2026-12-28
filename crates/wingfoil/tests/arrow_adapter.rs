@@ -26,8 +26,8 @@ use arrow_schema::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use serde::{Deserialize, Serialize};
 use serde_arrow::schema::{SchemaLike, TracingOptions};
 use wingfoil::adapters::arrow::{
-    ArrowCompression, ArrowReadOptions, ArrowSinkOps, ArrowWriteOptions, TimePartition, arrow_read,
-    arrow_read_with_options,
+    ArrowCompression, ArrowReadOptions, ArrowSinkOps, ArrowWriteOptions, CaptureItem,
+    TimePartition, arrow_read, arrow_read_capture, arrow_read_with_options, arrow_segments,
 };
 use wingfoil::prelude::*;
 use wingfoil::{NanoTime, RunFor, RunMode};
@@ -1420,4 +1420,411 @@ fn a_file_cut_inside_its_header_is_skipped_in_a_directory() {
         "not an IPC stream",
     );
     assert!(err.contains("failed to read the Arrow IPC stream header"));
+}
+
+// ---------------------------------------------------------------------------
+// Captures: when the recorder was running
+// ---------------------------------------------------------------------------
+
+type CaptureTicks<T> = Vec<(NanoTime, Vec<CaptureItem<T>>)>;
+
+fn replay_capture<T>(path: &Path) -> CaptureTicks<T>
+where
+    T: Clone + Default + Send + for<'de> Deserialize<'de> + 'static,
+{
+    let g = GraphBuilder::new();
+    let acc = arrow_read_capture::<T>(&g, path, ArrowReadOptions::default())
+        .unwrap()
+        .with_time()
+        .accumulate();
+    let mut r = g.build();
+    r.run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)
+        .unwrap();
+    r.value(&acc)
+        .into_iter()
+        .map(|(t, burst)| (t, burst.into_iter().collect()))
+        .collect()
+}
+
+/// A recorder that runs from `start` to `end` whether or not anything ticks at
+/// either, capturing `rows` in between.
+fn record_between(root: &Path, start: u64, rows: &[Quote], end: u64) {
+    let g = GraphBuilder::new();
+    let rows: Vec<_> = rows.iter().map(|r| (r.clone(), quote_time(r))).collect();
+    let _sink = g
+        .replay(rows)
+        .arrow_write_partitioned_with_options(root, TimePartition::Hour, segmented())
+        .unwrap();
+    // Keeps the run going to its end.
+    let _clock = g.replay(vec![((), NanoTime::new(end))]);
+    g.build()
+        .run(
+            RunMode::HistoricalFrom(NanoTime::new(start)),
+            RunFor::Forever,
+        )
+        .unwrap();
+}
+
+/// Undo a clean close, as a kill would have: no marker, no end-of-stream.
+fn kill(segment: &Path) {
+    let name = segment.file_name().unwrap().to_string_lossy();
+    std::fs::remove_file(segment.with_file_name(format!("_{name}.closed"))).unwrap();
+    let bytes = std::fs::read(segment).unwrap();
+    std::fs::write(segment, &bytes[..bytes.len() - 8]).unwrap();
+}
+
+/// The point of it all: three silences, told apart. One recorder is quiet over
+/// a partition boundary and then stops; the next is killed; the third stops
+/// having seen nothing.
+#[test]
+fn a_capture_replay_tells_a_quiet_feed_from_an_absent_recorder() {
+    use CaptureItem::{Row, Started, Stopped};
+    let root = tmp("capture");
+    let rows = [
+        q(OCT_2 + 10, 1.0, 1),
+        q(OCT_2 + HOUR + 10, 2.0, 2),
+        q(OCT_2 + HOUR + 200, 3.0, 3),
+    ];
+    record_between(&root, OCT_2, &rows[..2], OCT_2 + HOUR + 50);
+    record_between(&root, OCT_2 + HOUR + 100, &rows[2..], OCT_2 + HOUR + 250);
+    record_between(&root, OCT_2 + HOUR + 300, &[], OCT_2 + HOUR + 400);
+    let hour_1 = root.join("year=2026/month=10/day=02/hour=01");
+    kill(&hour_1.join("data.000002.arrows"));
+
+    let listed: Vec<_> = arrow_segments(&root)
+        .unwrap()
+        .into_iter()
+        .map(|s| {
+            let ns = |t: NanoTime| u64::from(t) - OCT_2;
+            let path = s.path.strip_prefix(&root).unwrap().to_path_buf();
+            (path, ns(s.start), s.last_row.map(ns), s.closed.map(ns))
+        })
+        .collect();
+    let day = Path::new("year=2026/month=10/day=02");
+    assert_eq!(
+        listed,
+        [
+            // Closed by the first row of the next hour, where the next starts.
+            (
+                day.join("hour=00/data.000001.arrows"),
+                0,
+                Some(10),
+                Some(HOUR + 10)
+            ),
+            (
+                day.join("hour=01/data.000001.arrows"),
+                HOUR + 10,
+                Some(HOUR + 10),
+                Some(HOUR + 50)
+            ),
+            (
+                day.join("hour=01/data.000002.arrows"),
+                HOUR + 100,
+                Some(HOUR + 200),
+                None
+            ),
+            (
+                day.join("hour=01/data.000003.arrows"),
+                HOUR + 300,
+                None,
+                Some(HOUR + 400)
+            ),
+        ]
+    );
+
+    let at = |ns: u64| NanoTime::new(OCT_2 + ns);
+    let row = |i: usize| Row(rows[i].clone());
+    assert_eq!(
+        replay_capture::<Quote>(&root),
+        [
+            (at(0), vec![Started]),
+            (at(10), vec![row(0)]),
+            // An hour of silence, and a new file, with the recorder there.
+            (at(HOUR + 10), vec![row(1)]),
+            (at(HOUR + 50), vec![Stopped { clean: true }]),
+            (at(HOUR + 100), vec![Started]),
+            // Killed: known to have been there at its last row, and no longer.
+            (at(HOUR + 200), vec![row(2), Stopped { clean: false }]),
+            (at(HOUR + 300), vec![Started]),
+            (at(HOUR + 400), vec![Stopped { clean: true }]),
+        ]
+    );
+    // The same path through the plain reader: the rows, and nothing else.
+    assert_eq!(replay(&root, ArrowReadOptions::default()), ticks_of(&rows));
+}
+
+/// Two recorders covering for each other: the capture has no gap while either
+/// runs, and both deliver their rows.
+#[test]
+fn overlapping_recorders_leave_no_gap() {
+    use CaptureItem::{Row, Started, Stopped};
+    let root = tmp("overlap");
+    let (a, b) = (q(OCT_2 + 10, 1.0, 1), q(OCT_2 + 30, 2.0, 2));
+    record_between(&root, OCT_2, std::slice::from_ref(&a), OCT_2 + 20);
+    record_between(&root, OCT_2 + 15, std::slice::from_ref(&b), OCT_2 + 40);
+    let at = |ns: u64| NanoTime::new(OCT_2 + ns);
+    assert_eq!(
+        replay_capture::<Quote>(&root),
+        [
+            (at(0), vec![Started]),
+            (at(10), vec![Row(a)]),
+            (at(30), vec![Row(b)]),
+            (at(40), vec![Stopped { clean: true }]),
+        ]
+    );
+}
+
+/// A marker vouches for the file it was written about, not for a shorter one.
+#[test]
+fn a_closed_segment_that_lost_its_tail_is_not_believed() {
+    let root = tmp("lost_tail");
+    let rows = [q(OCT_2 + 10, 1.0, 1), q(OCT_2 + 20, 2.0, 2)];
+    record_between(&root, OCT_2, &rows, OCT_2 + 30);
+    let segment = arrow_segments(&root).unwrap().remove(0);
+    assert_eq!(segment.closed, Some(NanoTime::new(OCT_2 + 30)));
+
+    let bytes = std::fs::read(&segment.path).unwrap();
+    std::fs::write(&segment.path, &bytes[..bytes.len() - 20]).unwrap();
+    let segment = arrow_segments(&root).unwrap().remove(0);
+    assert_eq!(segment.closed, None);
+    assert_eq!(segment.last_row, Some(NanoTime::new(OCT_2 + 10)));
+}
+
+/// A run aborted by another node still shut the recorder down in order, so the
+/// segment says when; a run the sink itself aborted may be missing rows, so it
+/// does not.
+#[test]
+fn only_a_sink_that_lost_nothing_marks_its_segment_closed() {
+    let run = |bad_row: bool| {
+        let dir = tmp("aborted_capture");
+        let g = GraphBuilder::new();
+        let ticks = g.ticker(Duration::from_nanos(10)).count();
+        let _sink = ticks
+            .map(move |&n| Flaky {
+                ts: n,
+                qty: if bad_row && n == 3 { -1 } else { 1 },
+            })
+            .arrow_write_with_options(dir.join("feed.arrows"), segmented())
+            .unwrap();
+        let _boom = ticks.for_each(move |&n| {
+            anyhow::ensure!(bad_row || n < 3, "downstream failure");
+            Ok(())
+        });
+        g.build()
+            .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(10))
+            .expect_err("aborted on tick 3");
+        arrow_segments(&dir).unwrap().remove(0).closed
+    };
+    assert_eq!(run(false), Some(NanoTime::new(20)));
+    assert_eq!(run(true), None);
+}
+
+#[test]
+fn capture_wiring_errors() {
+    // Files written without segments say nothing about when they were written.
+    let dir = tmp("not_segments");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_fixture(&dir.join("a.arrows"), &[q(10, 1.0, 1)], 1);
+    let g = GraphBuilder::new();
+    let options = ArrowReadOptions::default;
+    let err = wiring_error(
+        arrow_read_capture::<Quote>(&g, &dir, options()),
+        "no segment metadata",
+    );
+    assert!(err.contains("read it with `arrow_read`"), "{err}");
+
+    // Nothing in the directory got as far as a header.
+    std::fs::write(dir.join("a.arrows"), "").unwrap();
+    let err = wiring_error(
+        arrow_read_capture::<Quote>(&g, &dir, options()),
+        "no usable segment",
+    );
+    assert!(err.contains("no readable segment under"), "{err}");
+
+    let no_time = ArrowWriteOptions {
+        time_column: None,
+        ..segmented()
+    };
+    let quotes = g
+        .ticker(Duration::from_nanos(1))
+        .count()
+        .map(|&n| q(n, 0.0, 0));
+    let err = wiring_error(
+        quotes.arrow_write_with_options(dir.join("b.arrows"), no_time),
+        "segments are placed in time",
+    );
+    assert!(err.contains("`segments` needs a time column"), "{err}");
+}
+
+/// In real time a recorder that hears nothing was still there until it stopped.
+#[test]
+fn a_quiet_realtime_recorder_is_covered_to_its_end() {
+    let dir = tmp("quiet");
+    let g = GraphBuilder::new();
+    let quotes = g.ticker(Duration::from_secs(3_600)).count();
+    let _sink = quotes
+        .map(|&n| q(n, 0.0, 0))
+        .arrow_write_with_options(dir.join("feed.arrows"), segmented())
+        .unwrap();
+    let before = NanoTime::now();
+    let ran = Duration::from_millis(50);
+    g.build()
+        .run(RunMode::RealTime, RunFor::Duration(ran))
+        .unwrap();
+    let after = NanoTime::now();
+    let segment = arrow_segments(&dir).unwrap().remove(0);
+    let closed = segment.closed.expect("a clean stop");
+    assert!(before <= segment.start && closed <= after, "{segment:?}");
+    assert!(closed >= segment.start + ran, "{segment:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A real kill
+// ---------------------------------------------------------------------------
+
+const RECORDER_DIR: &str = "WF_ARROW_RECORDER_DIR";
+const RECORDER_RUN: &str = "WF_ARROW_RECORDER_RUN";
+/// The run that is left to finish rather than killed.
+const LAST_RUN: u32 = 3;
+
+/// A captured frame big enough that one batch takes several writes, so that a
+/// kill can land between them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Frame {
+    run: u32,
+    seq: u64,
+    text: String,
+}
+
+fn frame(run: u32, seq: u64) -> Frame {
+    Frame {
+        run,
+        seq,
+        text: format!("{run}:{seq};").repeat(8_000),
+    }
+}
+
+/// Not a test: the recorder process [`a_killed_recorder_loses_nothing`] starts.
+#[test]
+#[ignore = "the child process of a_killed_recorder_loses_nothing"]
+fn recorder_process() {
+    let Ok(dir) = std::env::var(RECORDER_DIR) else {
+        return;
+    };
+    let run: u32 = std::env::var(RECORDER_RUN).unwrap().parse().unwrap();
+    let g = GraphBuilder::new();
+    let _sink = g
+        .ticker(Duration::from_micros(500))
+        .count()
+        .map(move |&seq| frame(run, seq))
+        .arrow_write_partitioned_with_options(dir, TimePartition::Hour, segmented())
+        .unwrap();
+    let run_for = if run == LAST_RUN {
+        RunFor::Duration(Duration::from_millis(100))
+    } else {
+        // Bounded only so that an orphan does not outlive a failed test.
+        RunFor::Duration(Duration::from_secs(60))
+    };
+    g.build().run(RunMode::RealTime, run_for).unwrap();
+}
+
+/// A recorder killed with SIGKILL while writing, restarted, killed again, and
+/// restarted: every row that was on disk at each kill is still there, the runs
+/// replay in order, and the replay says where nobody was recording.
+#[cfg(unix)]
+#[test]
+fn a_killed_recorder_loses_nothing() {
+    let root = tmp("killed");
+    std::fs::create_dir_all(&root).unwrap();
+    let start = |run: u32| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recorder_process", "--ignored"])
+            .env(RECORDER_DIR, &root)
+            .env(RECORDER_RUN, run.to_string())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // Rows of `run` readable now, and the time of the last.
+    let on_disk = |run: u32| -> (u64, NanoTime) {
+        if arrows_in(&root).is_empty() {
+            return (0, NanoTime::ZERO);
+        }
+        let mut last = (0, NanoTime::ZERO);
+        for segment in arrow_segments(&root).unwrap() {
+            for batch in StreamReader::try_new(File::open(&segment.path).unwrap(), None).unwrap() {
+                // A batch still being written, or cut off.
+                let Ok(batch) = batch else { break };
+                for f in serde_arrow::from_record_batch::<Vec<StampedFrame>>(&batch).unwrap() {
+                    if f.run == run {
+                        last = (f.seq, NanoTime::new(f.time as u64));
+                    }
+                }
+            }
+        }
+        last
+    };
+
+    let mut kills = Vec::new();
+    for run in 1..LAST_RUN {
+        let mut child = start(run);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while on_disk(run).0 < 20 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "run {run} never wrote"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.kill().unwrap(); // SIGKILL
+        child.wait().unwrap();
+        kills.push((on_disk(run), NanoTime::now()));
+    }
+    assert!(start(LAST_RUN).wait().unwrap().success());
+    let last_run = on_disk(LAST_RUN).0;
+    assert!(last_run > 0);
+
+    let mut expected = Vec::new();
+    for (((rows, _), _), run) in kills.iter().zip(1..) {
+        expected.push(CaptureItem::Started);
+        expected.extend((1..=*rows).map(|seq| CaptureItem::Row(frame(run, seq))));
+        expected.push(CaptureItem::Stopped { clean: false });
+    }
+    expected.push(CaptureItem::Started);
+    expected.extend((1..=last_run).map(|seq| CaptureItem::Row(frame(LAST_RUN, seq))));
+    expected.push(CaptureItem::Stopped { clean: true });
+
+    let replayed: Vec<(NanoTime, CaptureItem<Frame>)> = replay_capture::<Frame>(&root)
+        .into_iter()
+        .flat_map(|(t, items)| items.into_iter().map(move |i| (t, i)))
+        .collect();
+    // Not `assert_eq!`: a failure would print megabytes.
+    assert_eq!(replayed.len(), expected.len());
+    for (i, ((_, got), want)) in replayed.iter().zip(&expected).enumerate() {
+        assert!(got == want, "item {i} differs");
+    }
+
+    // Each gap opens at the killed run's last row and closes after the kill.
+    let times = |item: CaptureItem<Frame>| -> Vec<NanoTime> {
+        replayed
+            .iter()
+            .filter(|(_, i)| *i == item)
+            .map(|(t, _)| *t)
+            .collect()
+    };
+    let opened = times(CaptureItem::Stopped { clean: false });
+    let closed = times(CaptureItem::Started);
+    for (i, ((_, last_row), killed)) in kills.iter().enumerate() {
+        assert_eq!(opened[i], *last_row);
+        assert!(closed[i + 1] >= *killed);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A [`Frame`] with its capture time.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StampedFrame {
+    time: i64,
+    run: u32,
+    seq: u64,
 }
