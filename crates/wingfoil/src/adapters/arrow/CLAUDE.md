@@ -2,7 +2,7 @@
 
 A serde-typed Apache Arrow IPC **streaming-format** (`.arrows`) file adapter —
 a lazy, bounded historical replay **source** over a file or a directory tree,
-and a flush-per-tick, crash-tolerant file **sink** with optional Hive-style
+and a batching, crash-tolerant file **sink** with optional Hive-style
 time partitioning. **Wingfoil-only**: there is no legacy twin, so no port-plan
 entry and no parity tests. The columnar cousin of [`csv`](../csv/CLAUDE.md).
 
@@ -52,7 +52,7 @@ lz4 is not offered (add `arrow-ipc/lz4` and a variant when someone needs it).
 | `ArrowSinkOps::arrow_write_with_options(path, ArrowWriteOptions)` | sink trait (required) | |
 | `ArrowSinkOps::arrow_write_partitioned(root, TimePartition)` | sink trait (provided) | |
 | `ArrowSinkOps::arrow_write_partitioned_with_options(root, TimePartition, ArrowWriteOptions)` | sink trait (required) | |
-| `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` true, `time_column` `Some("time")`, `file_name` `data.arrows`, `compression` `Uncompressed`, `segments` false |
+| `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` false, `flush_interval` `Some(1s)`, `time_column` `Some("time")`, `file_name` `data.arrows`, `compression` `Uncompressed`, `segments` false |
 | `ArrowCompression` | enum | `Uncompressed`, and `Zstd` under `arrow-zstd` |
 | `TimePartition` | enum | `Year` / `Month` / `Day` / `Hour`, UTC, defined in `columnar.rs` and re-exported |
 
@@ -66,8 +66,20 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   `aborted_run_leaves_a_readable_file` and
   `sink_without_per_tick_flush_writes_at_teardown` fail if it is removed.
 - **Every batch is flushed to the OS on write** (`IpcFile::write`), not
-  `fsync`ed. With `flush_every_tick` (default) that is once per tick; without
-  it, once per full `batch_size`, per partition switch, and at teardown.
+  `fsync`ed. By default that is once per full `batch_size`, once the oldest
+  pending row is `flush_interval` old, per partition switch, and at teardown;
+  with `flush_every_tick`, once per tick.
+- **The age bound is a node of its own** (`BatchSinkFlush`, `SCHEDULES`), wired
+  after the per-tick closure. It writes overdue rows whenever it runs, and in
+  **real time only** schedules itself for when the oldest pending row falls
+  due, which is what gets a feed that has gone quiet onto disk. It does not
+  schedule in a backtest: a callback queued past the last row would move the
+  end of a `RunFor::Forever` run, and teardown writes the rest anyway. Graph
+  time decides in both modes, so a backtest's files are the same every run.
+  Pinned by `the_default_batches_ticks_until_the_oldest_is_a_second_old` and
+  `a_quiet_realtime_feed_is_written_when_the_interval_is_up`. `parquet` passes
+  `None`: its file is unreadable until its footer is written, so an early
+  batch buys nothing.
 - **A file without the end-of-stream marker still reads** (arrow-ipc treats
   EOF at a message boundary as end of stream), which is what makes a crash
   lose only the pending rows and a mid-run read possible. EOF *inside* a
@@ -143,7 +155,7 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
 
 Canonical list: the `# Deviations` block in `arrow/mod.rs` (departures from the
 `/new-adapter` conventions, since there is no legacy oracle): `for_each` +
-`finally` instead of `for_each_mut`, and per-tick flush as the default.
+`finally` instead of `for_each_mut`.
 
 ## Tests
 

@@ -121,6 +121,15 @@ fn rows_now(path: &Path) -> usize {
     reader.map(|b| b.unwrap().num_rows()).sum()
 }
 
+/// The default with every tick written as it comes: for the tests about what a
+/// kill leaves, which the default (batched) would hide behind pending rows.
+fn per_tick() -> ArrowWriteOptions {
+    ArrowWriteOptions {
+        flush_every_tick: true,
+        ..Default::default()
+    }
+}
+
 type Ticks = Vec<(NanoTime, Vec<Quote>)>;
 
 fn flatten(ticks: Vec<(NanoTime, Burst<Quote>)>) -> Ticks {
@@ -375,7 +384,9 @@ fn round_trip_preserves_values_times_and_schema() {
             .map(|r| q(r.ts, r.px + 1.0, r.qty))
             .collect::<Burst<Quote>>()
     });
-    let _sink = bumped.arrow_write(&output).unwrap();
+    let _sink = bumped
+        .arrow_write_with_options(&output, per_tick())
+        .unwrap();
     g.build()
         .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)
         .unwrap();
@@ -637,7 +648,7 @@ fn probe_while_writing(path: &Path, options: ArrowWriteOptions, cycles: u32) -> 
 #[test]
 fn sink_streams_one_batch_per_tick() {
     let path = tmp("streams.arrows");
-    let seen = probe_while_writing(&path, ArrowWriteOptions::default(), 5);
+    let seen = probe_while_writing(&path, per_tick(), 5);
     assert_eq!(seen.len(), 5);
     for (k, rows) in seen.iter().enumerate() {
         assert!(*rows == k || *rows == k + 1, "tick {}: {rows} rows", k + 1);
@@ -649,6 +660,110 @@ fn sink_streams_one_batch_per_tick() {
         batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>(),
         [1; 5]
     );
+}
+
+/// The row counts of a file's batches.
+fn batch_rows(path: &Path) -> Vec<usize> {
+    read_batches(path).1.iter().map(|b| b.num_rows()).collect()
+}
+
+/// The default batches: ticks closer together than `flush_interval` share a
+/// batch, and nothing is written until one is due. A tick that finds the oldest
+/// pending row overdue writes everything pending, itself included; what is left
+/// goes out at teardown. Graph time decides, so the file is the same every run.
+#[test]
+fn the_default_batches_ticks_until_the_oldest_is_a_second_old() {
+    let path = tmp("batched.arrows");
+    // Four ticks 400 ms apart: 0.4 s, 0.8 s, 1.2 s, 1.6 s. The first is a
+    // second old at 1.4 s, which the tick at 1.6 s finds.
+    let seen = {
+        let g = GraphBuilder::new();
+        let ticks = g.ticker(Duration::from_millis(400)).count();
+        let _sink = ticks
+            .map(|&n| q(n, n as f64, n as i64))
+            .arrow_write(&path)
+            .unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (probe_seen, probe_path) = (seen.clone(), path.clone());
+        let _probe = ticks.for_each(move |_| {
+            probe_seen.borrow_mut().push(rows_now(&probe_path));
+            Ok(())
+        });
+        g.build()
+            .run(
+                RunMode::HistoricalFrom(NanoTime::new(400_000_000)),
+                RunFor::Cycles(5),
+            )
+            .unwrap();
+        seen.take()
+    };
+    // The probe shares each cycle with the sink and may run on either side of
+    // it, so the tick that writes is not asserted: only that three ticks in
+    // nothing has been written, and that by the fifth the first four have.
+    assert_eq!(seen[..3], [0, 0, 0], "{seen:?}");
+    assert_eq!(seen[4], 4, "{seen:?}");
+    assert_eq!(batch_rows(&path), [4, 1]);
+}
+
+/// `flush_interval: None` leaves only `batch_size` and teardown.
+#[test]
+fn without_a_flush_interval_only_a_full_batch_is_written() {
+    let path = tmp("no_interval.arrows");
+    let options = ArrowWriteOptions {
+        batch_size: 3,
+        flush_interval: None,
+        ..Default::default()
+    };
+    let g = GraphBuilder::new();
+    let _sink = g
+        .ticker(Duration::from_secs(10))
+        .count()
+        .map(|&n| q(n, n as f64, n as i64))
+        .arrow_write_with_options(&path, options)
+        .unwrap();
+    g.build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(7))
+        .unwrap();
+    assert_eq!(batch_rows(&path), [3, 3, 1]);
+}
+
+/// In real time a feed that goes quiet is still written: the sink wakes itself
+/// when its oldest pending row falls due, with no further tick to prompt it.
+/// One row is sent and the run then idles well past the interval; the row is
+/// on disk before the run ends, which only the sink's own wake can explain.
+#[test]
+fn a_quiet_realtime_feed_is_written_when_the_interval_is_up() {
+    let path = tmp("quiet_flush.arrows");
+    let options = ArrowWriteOptions {
+        flush_interval: Some(Duration::from_millis(50)),
+        ..Default::default()
+    };
+    let g = GraphBuilder::new();
+    let (rows, sender) = g.channel::<Quote>();
+    let _sink = rows.arrow_write_with_options(&path, options).unwrap();
+    // Looks at the file every 20 ms, on a clock of its own.
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (probe_seen, probe_path) = (seen.clone(), path.clone());
+    let _probe = g.ticker(Duration::from_millis(20)).for_each(move |_| {
+        probe_seen.borrow_mut().push(rows_now(&probe_path));
+        Ok(())
+    });
+    assert!(sender.send(q(1, 1.0, 1)));
+    g.build()
+        .run(
+            RunMode::RealTime,
+            RunFor::Duration(Duration::from_millis(400)),
+        )
+        .unwrap();
+    let seen = seen.take();
+    assert_eq!(seen.first(), Some(&0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&1), "{seen:?}");
+    // Written by the wake, not by teardown: several looks before the end saw it.
+    assert!(
+        seen.iter().filter(|rows| **rows == 1).count() >= 3,
+        "{seen:?}"
+    );
+    assert_eq!(batch_rows(&path), [1]);
 }
 
 /// Without per-tick flush, and a batch that never fills, nothing reaches the
@@ -677,7 +792,7 @@ fn sink_without_per_tick_flush_writes_at_teardown() {
 /// ran at teardown and wrote them.
 #[test]
 fn aborted_run_leaves_a_readable_file() {
-    let per_tick = ArrowWriteOptions::default();
+    let per_tick = per_tick();
     let at_teardown = ArrowWriteOptions {
         flush_every_tick: false,
         ..Default::default()
@@ -941,7 +1056,7 @@ struct StampedFlaky {
 /// burst — are still written at teardown.
 #[test]
 fn unserializable_record_keeps_earlier_rows() {
-    let per_tick = ArrowWriteOptions::default();
+    let per_tick = per_tick();
     let at_teardown = ArrowWriteOptions {
         flush_every_tick: false,
         ..Default::default()
@@ -1067,7 +1182,7 @@ fn every_truncation_reads_back(compression: ArrowCompression) {
         let path = tmp("prefix.arrows");
         let options = ArrowWriteOptions {
             compression,
-            ..Default::default()
+            ..per_tick()
         };
         if n == 0 {
             // A graph that never ticks: the schema message and the marker.
@@ -1088,7 +1203,7 @@ fn every_truncation_reads_back(compression: ArrowCompression) {
     }
     let options = ArrowWriteOptions {
         compression,
-        ..Default::default()
+        ..per_tick()
     };
     write_lines(&path, TICKS as u32, options);
     let whole = std::fs::read(&path).unwrap();
@@ -1124,7 +1239,7 @@ fn a_file_cut_at_any_byte_reads_back_to_its_last_whole_batch() {
 #[test]
 fn a_corrupt_batch_with_bytes_after_it_is_still_an_error() {
     let path = tmp("corrupt.arrows");
-    write_lines(&path, 3, ArrowWriteOptions::default());
+    write_lines(&path, 3, per_tick());
     let mut bytes = std::fs::read(&path).unwrap();
     // The second message's flatbuffer, found from its text payload backwards:
     // break the root offset right after a continuation marker and length.
@@ -1179,7 +1294,7 @@ fn run_error(path: &Path) -> String {
 fn a_damaged_length_with_batches_after_it_is_an_error_not_a_short_file() {
     for (name, offset) in [("metadata", 6), ("body", 0)] {
         let path = tmp("damaged_length.arrows");
-        write_lines(&path, 5, ArrowWriteOptions::default());
+        write_lines(&path, 5, per_tick());
         let mut bytes = std::fs::read(&path).unwrap();
         let second_batch = message_starts(&bytes)[2];
         if name == "metadata" {
@@ -1215,7 +1330,7 @@ fn a_damaged_length_with_batches_after_it_is_an_error_not_a_short_file() {
 #[test]
 fn a_zeroed_tail_is_an_error_not_an_early_end() {
     let path = tmp("zeroed_tail.arrows");
-    write_lines(&path, 5, ArrowWriteOptions::default());
+    write_lines(&path, 5, per_tick());
     let mut bytes = std::fs::read(&path).unwrap();
     let fourth_batch = message_starts(&bytes)[4];
     bytes[fourth_batch..].fill(0);
@@ -1271,7 +1386,7 @@ mod compressed {
 fn segmented() -> ArrowWriteOptions {
     ArrowWriteOptions {
         segments: true,
-        ..Default::default()
+        ..per_tick()
     }
 }
 

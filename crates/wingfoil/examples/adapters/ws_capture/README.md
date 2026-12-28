@@ -14,9 +14,11 @@ source swapped:
 | live | `ws_items(..)`, with `arrow_write(..)` beside the graph | `RealTime` |
 | backtest | `arrow_read(..)` | `HistoricalFrom` |
 
-The [`arrow`](../arrow/) sink is the one to capture with. It puts every tick on
-disk as it happens, and a file cut off by a crash still reads back to its last
-complete batch (a tick, unless one tick holds more than `batch_size` rows). This
+The [`arrow`](../arrow/) sink is the one to capture with. It writes a batch at
+least once a second, and a file cut off by a crash still reads back to its last
+complete batch, so a kill costs at most the second in flight
+(`flush_every_tick: true` makes that the tick in flight, in a much larger
+file). This
 example captures one short session to one file; see
 [Long-running captures](#long-running-captures) for one that has to survive
 restarts.
@@ -129,10 +131,10 @@ let replayed = wire(&items);
 After a kill the gap is known to start no earlier than the last row, because a
 killed recorder cannot say more; `Stopped { clean: false }` marks those.
 
-A file of one-row batches is large, with about a kilobyte of framing on every
-row, and compressing it does not help much. With `flush_every_tick: false`, a
-`batch_size` of as many rows as a crash may cost, and `ArrowCompression::Zstd`
-(feature `arrow-zstd`), the same rows take a small fraction of the space. The
+The sink batches by default because a batch carries about a kilobyte of framing
+whatever it holds: one row to a batch is mostly framing, and compressing it does
+not help. Add `ArrowCompression::Zstd` (feature `arrow-zstd`) and a busy feed's
+rows take a small fraction of the space. The
 [adapter docs](../../../src/adapters/arrow/mod.rs) have the measurements.
 
 ## Output

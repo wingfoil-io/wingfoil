@@ -1,6 +1,6 @@
 //! An Apache Arrow IPC **streaming-format** file adapter (`.arrows`) — a
 //! serde-typed, lazy, bounded-memory replay **source** and an append-only,
-//! flush-per-tick, crash-tolerant file **sink**, with optional Hive-style time
+//! crash-tolerant file **sink**, with optional Hive-style time
 //! partitioning. The columnar cousin of the [`csv`](crate::adapters::csv)
 //! adapter.
 //!
@@ -9,9 +9,12 @@
 //! takes. [`serde_arrow`] maps them to and from Arrow record batches, so a
 //! record type needs no Arrow-specific code.
 //!
-//! **This is the durable live-capture format.** Every tick's rows reach the OS
-//! as one self-contained IPC message, so a file is readable while it is being
-//! written and a crash loses at most the rows of the tick in flight. The
+//! **This is the live-capture format.** Rows reach the OS as self-contained IPC
+//! messages, so a file is readable while it is being written and a crash loses
+//! only the rows not yet written: by default at most a second's worth, or with
+//! [`flush_every_tick`](ArrowWriteOptions::flush_every_tick) the tick in
+//! flight. It is not guaranteed delivery; a feed that must not lose a message
+//! wants a log built for that. The
 //! `parquet` adapter is the compact archive / backtest format, built on the
 //! same columnar core (`adapters/arrow/columnar.rs`); compacting a capture is
 //! just a graph — `arrow_read(dir)` into `parquet_write_partitioned(...)`.
@@ -21,8 +24,8 @@
 //! **None from legacy — there is no legacy `arrow` adapter.** This module is new
 //! capability in wingfoil (like [`lines`](crate::adapters::lines) and
 //! [`ws`](crate::adapters::ws)), so nothing here can regress against a parity
-//! oracle and the deviation register carries no row for it. Two departures from
-//! the `/new-adapter` conventions are deliberate:
+//! oracle and the deviation register carries no row for it. One departure from
+//! the `/new-adapter` conventions is deliberate:
 //!
 //! 1. **The sink is `for_each` + [`finally`](crate::fluent::StreamOps::finally),
 //!    not `for_each_mut`.** The writer must be *finished* at teardown — the
@@ -31,12 +34,6 @@
 //!    `Rc<RefCell<_>>` shared by the per-tick closure and the `finally`
 //!    closure; `finally` runs even when a cycle aborts the run, so the file
 //!    holds every row pushed before the abort.
-//! 2. **Per-tick flush is the default** ([`ArrowWriteOptions::flush_every_tick`]).
-//!    A columnar format usually batches for size; this one's job is durable live
-//!    capture, so each tick becomes its own record batch and is flushed to the
-//!    OS before the cycle ends. Set it to `false` (with a larger
-//!    [`batch_size`](ArrowWriteOptions::batch_size)) for fewer, larger batches
-//!    when durability per tick does not matter.
 //!
 //! # Layering
 //!
@@ -136,8 +133,10 @@
 //! error naming it). Each tick pushes the burst's rows into a `serde_arrow`
 //! builder one record at a time — a leading `time` column carrying the graph
 //! time as `Timestamp(Nanosecond, None)`, then `T`'s fields. When
-//! [`batch_size`](ArrowWriteOptions::batch_size) rows are pending, or at the
-//! end of the tick when [`flush_every_tick`](ArrowWriteOptions::flush_every_tick),
+//! [`batch_size`](ArrowWriteOptions::batch_size) rows are pending, when the
+//! oldest has waited [`flush_interval`](ArrowWriteOptions::flush_interval), or
+//! at the end of the tick with
+//! [`flush_every_tick`](ArrowWriteOptions::flush_every_tick),
 //! the pending rows become one record batch, appended and flushed to the OS
 //! (not `fsync`ed — a power cut is the OS's to survive). Teardown writes what
 //! is still pending plus the end-of-stream marker. A file cut off anywhere after
@@ -229,9 +228,9 @@
 //! | Killed | What is left |
 //! |---|---|
 //! | before the first file's schema message is out | nothing usable; the file is skipped, and that run is not known to have happened |
-//! | between ticks | every row, with the default per-tick flush |
-//! | during a tick | every earlier tick; the batch being written is dropped on read |
-//! | with rows pending (`flush_every_tick: false`) | all but the pending rows, fewer than `batch_size` of them |
+//! | with rows pending (the default) | all but the pending rows: under a second of them, and fewer than `batch_size` |
+//! | between ticks, with `flush_every_tick` | every row |
+//! | during a write | every batch before it; the one being written is dropped on read |
 //! | while finishing | every row; if the marker was not out, the segment reads as cut off |
 //!
 //! That is a *process* dying. Nothing is `fsync`ed, so a power cut or kernel
@@ -245,12 +244,12 @@
 //! names its codec — but it does need the same feature: without it a compressed
 //! batch fails to decode. lz4 streams are not supported.
 //!
-//! **The gain comes from the batch, not the codec.** A one-row batch carries
-//! the best part of a kilobyte of uncompressed framing and shares no history
-//! with the batch before it, so what
-//! [`flush_every_tick`](ArrowWriteOptions::flush_every_tick) writes for a
-//! one-row tick shrinks little, or grows. Measured on 200,000 one-row ticks of
-//! ~130-byte JSON-like text, optimized build:
+//! **The gain comes from the batch, not the codec.** A batch carries the best
+//! part of a kilobyte of uncompressed framing whatever it holds — a description
+//! of every column's buffers, each padded — and shares no history with the
+//! batch before it. So a one-row batch is mostly framing, and compressing it
+//! gains nothing. Measured on 200,000 one-row ticks of ~130-byte JSON-like
+//! text, optimized build:
 //!
 //! | Batch | Uncompressed | zstd |
 //! |---|---|---|
@@ -258,10 +257,12 @@
 //! | 64 rows | 176 bytes/row, 0.9 µs | 38 bytes/row, 1.3 µs |
 //! | 1024 rows | 166 bytes/row, 0.7 µs | 22 bytes/row, 0.9 µs |
 //!
-//! So pair it with `flush_every_tick: false` and a
-//! [`batch_size`](ArrowWriteOptions::batch_size) of as many rows as a crash may
-//! cost; or capture per tick, uncompressed, and compact afterwards, which is a
-//! graph: `arrow_read(capture)` into a compressed, batched sink.
+//! That is why batching is the default, and why it is bounded two ways: a batch
+//! is written when [`batch_size`](ArrowWriteOptions::batch_size) rows are
+//! pending, or when the oldest has waited
+//! [`flush_interval`](ArrowWriteOptions::flush_interval). A busy feed fills
+//! batches and compresses well; a slow one writes small batches of what little
+//! it has, and is never more than the interval behind.
 
 mod capture;
 pub(crate) mod columnar;
@@ -269,6 +270,7 @@ pub(crate) mod columnar;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
@@ -350,11 +352,23 @@ pub struct ArrowWriteOptions {
     /// as `1`.
     pub batch_size: usize,
     /// Write the pending rows as a batch at the end of every tick, so each
-    /// tick is on disk before the next cycle. Default `true` — the format's
-    /// job is durable live capture. With `false`, rows are written only when
-    /// `batch_size` fills, when a partitioned sink moves to the next
-    /// partition, and at teardown.
+    /// tick is on disk before the next cycle. Default `false`: a batch of one
+    /// tick is mostly framing (about 1 KiB around a row of 130 bytes), and
+    /// compression has nothing to work on. Turn it on for a capture that must
+    /// not lose a tick to a kill. With `false`, rows are written when
+    /// `batch_size` fills, when [`flush_interval`](Self::flush_interval) is up,
+    /// when a partitioned sink moves to the next partition, and at teardown;
+    /// a kill loses the rows still pending.
     pub flush_every_tick: bool,
+    /// Write the pending rows once the oldest has waited this long, so a kill
+    /// loses at most this much of a feed too slow to fill a batch. Default one
+    /// second; `None` for no such bound. Measured on the graph's clock. In real
+    /// time the sink wakes itself when the bound falls due, so a feed that has
+    /// gone quiet is still written. In a backtest nothing is waiting on the
+    /// file: overdue rows are written when the next tick finds them, or at
+    /// teardown, and the files come out the same on every run. Not used with
+    /// [`flush_every_tick`](Self::flush_every_tick).
+    pub flush_interval: Option<Duration>,
     /// Name of the leading graph-time column, a nanosecond `Timestamp` with no
     /// time zone; `None` writes `T`'s columns only. Default `Some("time")`,
     /// matching the csv sink's leading `time` column.
@@ -379,7 +393,8 @@ impl Default for ArrowWriteOptions {
     fn default() -> Self {
         Self {
             batch_size: 1024,
-            flush_every_tick: true,
+            flush_every_tick: false,
+            flush_interval: Some(Duration::from_secs(1)),
             time_column: Some("time".to_owned()),
             file_name: format!("data.{EXTENSION}"),
             compression: ArrowCompression::default(),
@@ -706,8 +721,8 @@ impl Iterator for IpcBatches {
 /// An extension trait on `Stream<Burst<T>>` — and, for convenience, `Stream<T>`
 /// (each value auto-wrapped into a one-element burst) — so `use`ing it enables
 /// `stream.arrow_write(path)` chaining. Each emitted burst appends every record
-/// as one `(time, record)` row; rows are written as record batches and flushed
-/// per tick by default (see [`ArrowWriteOptions`]), and the file is finished at
+/// as one `(time, record)` row; rows are written as record batches, a batch at
+/// least once a second by default (see [`ArrowWriteOptions`]), and the file is finished at
 /// teardown. An I/O or serialization error aborts the run with context.
 ///
 /// The two plain methods are provided; an implementor writes the two
@@ -859,6 +874,7 @@ fn sink_config(options: ArrowWriteOptions) -> SinkConfig {
         batch_size: options.batch_size,
         time_column: options.time_column,
         flush_every_tick: options.flush_every_tick,
+        flush_interval: options.flush_interval,
         segments: options.segments,
     }
 }
@@ -909,7 +925,8 @@ mod tests {
     fn write_defaults_are_pinned() {
         let d = ArrowWriteOptions::default();
         assert_eq!(d.batch_size, 1024);
-        assert!(d.flush_every_tick);
+        assert!(!d.flush_every_tick);
+        assert_eq!(d.flush_interval, Some(Duration::from_secs(1)));
         assert_eq!(d.time_column.as_deref(), Some("time"));
         assert_eq!(d.file_name, "data.arrows");
         assert_eq!(d.compression, ArrowCompression::Uncompressed);

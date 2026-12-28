@@ -30,6 +30,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, TimestampNanosecondArray};
@@ -333,6 +334,9 @@ pub(crate) struct SinkConfig {
     /// Hand the pending rows to the writer at the end of every tick, rather
     /// than only when `batch_size` fills (and at teardown).
     pub(crate) flush_every_tick: bool,
+    /// Hand the pending rows to the writer once the oldest has waited this
+    /// long, on the graph's clock. `None` for no such bound.
+    pub(crate) flush_interval: Option<Duration>,
     /// Never open a file that exists: every run, and every partition it
     /// reaches, writes a new numbered one beside it (see [`create_segment`]) and
     /// records when it was written (see [`capture`]). Needs a `time_column`.
@@ -372,6 +376,8 @@ where
         open: None,
         router: None,
         flush_every_tick: config.flush_every_tick,
+        flush_interval: config.flush_interval.map(NanoTime::from),
+        pending_since: None,
         segment: None,
     };
     if config.segments {
@@ -417,6 +423,36 @@ where
         .for_each(move |(time, burst): &(NanoTime, Burst<T>)| {
             per_tick.borrow_mut().on_tick(*time, burst)
         });
+    // The age bound needs waking on a feed that has gone quiet, which no tick
+    // of the stream will do: a node of its own that schedules itself for when
+    // the oldest pending row falls due. Only in real time. A backtest has no
+    // one waiting on the file, its pending rows are written when the next tick
+    // finds them overdue or at teardown, and a callback queued past the last
+    // row would move the end of a `RunFor::Forever` run.
+    let written = match config.flush_interval {
+        None => written,
+        Some(_) if config.flush_every_tick => written,
+        Some(_) => {
+            let overdue = state.clone();
+            written.wire(move |b, h| {
+                b.register_op1(
+                    h,
+                    "BatchSinkFlush",
+                    Activation::SCHEDULES,
+                    (),
+                    || (),
+                    move |_, _, _: &(), ctx| {
+                        let mut sink = overdue.borrow_mut();
+                        sink.flush_overdue(ctx.time())?;
+                        if let (RunMode::RealTime, Some(due)) = (ctx.run_mode(), sink.due()) {
+                            ctx.schedule(due);
+                        }
+                        Ok(Tick::<()>::Quiet)
+                    },
+                )
+            })
+        }
+    };
     if !config.segments {
         return Ok(written.finally(move |_| state.borrow_mut().close_file()));
     }
@@ -476,6 +512,11 @@ struct BatchSink<T, W: BatchFileWriter> {
     /// `None` for a single-file sink.
     router: Option<Router>,
     flush_every_tick: bool,
+    /// See [`SinkConfig::flush_interval`].
+    flush_interval: Option<NanoTime>,
+    /// The graph time of the oldest pending row; `None` when nothing is pending
+    /// (or every tick is written as it comes).
+    pending_since: Option<NanoTime>,
     /// `None` for a sink that truncates.
     segment: Option<Segment>,
 }
@@ -579,8 +620,29 @@ where
         }
         if self.flush_every_tick {
             self.write_pending()?;
+        } else if self.batch.pending() > 0 {
+            self.pending_since.get_or_insert(time);
         }
         Ok(())
+    }
+
+    /// When the oldest pending row has waited [`flush_interval`]
+    /// (SinkConfig::flush_interval); `None` if nothing is pending or there is no
+    /// such bound.
+    fn due(&self) -> Option<NanoTime> {
+        Some(self.pending_since? + self.flush_interval?)
+    }
+
+    /// Write the pending rows if the oldest has waited long enough at `now`.
+    fn flush_overdue(&mut self, now: NanoTime) -> Result<()> {
+        if self.due().is_none_or(|due| due > now) {
+            return Ok(());
+        }
+        let written = self.write_pending();
+        if let Some(segment) = &mut self.segment {
+            segment.failed |= written.is_err();
+        }
+        written
     }
 
     /// For a partitioned sink, make the file for `time`'s partition the open
@@ -625,6 +687,7 @@ where
             );
         };
         let context = || format!("{adapter}: writing to {}", file.path.display());
+        self.pending_since = None;
         let Some(batch) = self.batch.take_batch().with_context(context)? else {
             return Ok(());
         };

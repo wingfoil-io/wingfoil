@@ -4,9 +4,10 @@ The Arrow IPC adapter end to end: capture a stream into a Hive-partitioned tree
 of `.arrows` files — one directory per UTC day — then replay the whole tree back
 as one stream, each row at the graph time that wrote it.
 
-Arrow IPC is the durable **live-capture** format: the sink flushes every tick's
-rows to the OS as one self-contained record batch, so a file is readable while
-it is still being written and a crash loses at most the tick in flight. The
+Arrow IPC is the **live-capture** format: the sink writes rows to the OS as
+self-contained record batches, at least once a second, so a file is readable
+while it is still being written and a crash loses at most the second in flight.
+The
 partitioned layout is the one Hive, Spark, DuckDB, pyarrow and pandas discover
 natively.
 

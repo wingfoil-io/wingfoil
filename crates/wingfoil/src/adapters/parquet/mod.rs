@@ -561,6 +561,7 @@ fn sink_config(options: ParquetWriteOptions) -> SinkConfig {
         batch_size: options.batch_size,
         time_column: options.time_column,
         flush_every_tick: false,
+        flush_interval: None,
         segments: false,
     }
 }
