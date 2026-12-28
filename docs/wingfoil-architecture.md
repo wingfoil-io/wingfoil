@@ -134,6 +134,15 @@ and returns the same output tuple. `Tier::default()` reads `WINGFOIL_TIER`,
 falling back to the build profile — and since both engines are in the binary
 regardless, that variable flips tiers **without a rebuild**.
 
+**Every tier runs a cycle's nodes in wiring order**, so they agree on side
+effects as well as values: of two sinks with no path between them, the one
+wired first runs first, however deep each sits. A `nested()` island runs its
+interior at its own place in that order, exactly where the same wiring laid
+flat would. Runtime splices are the one exception, and only the interpreted
+engine has them: a node spliced beneath a caller wired before it runs just
+before that caller. `tests/tier_dispatch_order.rs` and `tests/dynamic_graph.rs`
+pin this.
+
 The interpreted engine is the one to develop against: it honours the
 `instrument-*` span features and supports dynamic graph surgery, neither of
 which the monomorphized tiers have. Error context is *not* a difference — all

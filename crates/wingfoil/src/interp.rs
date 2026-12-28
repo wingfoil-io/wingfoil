@@ -8,20 +8,21 @@
 //! monomorphized function* a compiled runner calls; the engines share
 //! semantics by construction.
 //!
-//! Execution model: a sparse dirty-list, matching legacy wingfoil's
-//! `dirty_nodes_by_layer` (see `docs/planning/port-plan.md` "Phase 4.5"). At `build()`
+//! Execution model: a sparse dirty-list (see `docs/planning/port-plan.md` "Phase 4.5"). At `build()`
 //! each node gets an *active-downstream* adjacency list. Each cycle seeds a
 //! work set from the frontier — `always` busy-poll ops and kernel-marked
 //! callback-activated ops (tickers, `delay` pops, feedback source, channel
 //! replay) — then propagates the tick frontier forward: a node that ticks
 //! marks its active downstream neighbours dirty. The work set drains in
-//! ascending node **index** order (an index min-heap); wiring order is a valid
-//! topological order over *all* edges — active and passive, since the fluent
-//! API forces a stream to exist before it is referenced — so each node fires
-//! exactly once after everything it reads. This is glitch-free, gives results
-//! **identical** to legacy wingfoil (and byte-identical to the previous
-//! full-index sweep it replaces), but per-cycle work is proportional to the
-//! nodes that actually fire, not the graph size `N`.
+//! **wiring order**, which is a valid topological order over *all* edges —
+//! active and passive, since the fluent API forces a stream to exist before it
+//! is referenced — so each node fires exactly once after everything it reads.
+//! This is glitch-free, and it is the order the `nitro!` tiers and the
+//! [`FullSweep`](Dispatch::FullSweep) oracle run a cycle in too, so side
+//! effects agree as well as values (`tests/tier_dispatch_order.rs`). Per-cycle
+//! work is proportional to the nodes that actually fire, not the graph size
+//! `N`. The one thing wiring order cannot express is a runtime splice; see
+//! [`Runner::rank`] for how that is ordered.
 //!
 //! Value slots are reached only through [`SlotRef<T>`] — the frozen access
 //! boundary between ops and the value store. Each `SlotRef` wraps an individual
@@ -503,12 +504,9 @@ struct NodeRt {
     /// Indices of upstream nodes this node **reads but is not triggered by**
     /// (the passive edges — `sample`'s data leg, a `bimap`/`trimap` inactive
     /// input). They never appear in `active_downs` (no tick propagates along
-    /// them), but they *do* count toward the node's dispatch `layer`: a passive
+    /// them), but they *do* constrain the node's dispatch `rank`: a passive
     /// reader must run after the value it reads, exactly as an active one must.
-    /// Legacy tracks the same fact (every upstream, active or passive, raises
-    /// the layer — `graph.rs:794`, `fix_layers` at `graph.rs:1153`); the
-    /// index-order engine got this for free from wiring order, but the layered
-    /// engine (and dynamic `fix_layers`) needs it explicit.
+    /// Wiring order gives that for free; a dynamic splice needs it explicit.
     passive_ups: Vec<usize>,
     /// The op's `ACTIVATION` — this contract drives dispatch: nodes without
     /// `callback_activated()` skip the dirty check entirely, and `always`
@@ -926,7 +924,7 @@ impl Builder {
     /// this graph's output — the worker — can make progress. The trigger must
     /// tick at (at least) every instant the receiver should deliver at, and
     /// should be sequenced *after* whatever sends the worker its input (wire the
-    /// send sink as the trigger, so its lower layer runs first each cycle).
+    /// send sink as the trigger, so it runs first each cycle).
     pub(crate) fn channel_triggered<T: Clone + Default + 'static>(
         &mut self,
         trigger: usize,
@@ -1424,8 +1422,8 @@ impl Builder {
     /// Record the passive upstream edges of the node at `idx` (the node just
     /// pushed by [`push_node`](Self::push_node)). Passive edges are read but do
     /// not trigger, so they stay out of `active_ups`/`active_downs`; they are
-    /// tracked only so `build()` (and dynamic `fix_layers`) can raise the
-    /// node's dispatch `layer` above every value it reads. Called by the
+    /// tracked so a dynamic splice can keep the node's dispatch `rank` after
+    /// every value it reads. Called by the
     /// `bimap` / `trimap` family (whose active/passive split is a runtime
     /// argument) and by the `#[op]`-generated wiring of any op declaring a
     /// `passive = [..]` mask (`sample`, `join_passive`); all-active shapes
@@ -2458,7 +2456,7 @@ impl Builder {
         });
         // An island can read outer streams passively (a `nitro!` input marked
         // `passive`); those edges do not trigger the composite but must still
-        // raise its layer above the values it reads.
+        // rank it after the values it reads.
         self.set_passive_ups(idx, passive_ups);
         self.make_handle(idx)
     }
@@ -2560,8 +2558,8 @@ impl Builder {
     // that turns wiring into the dispatch topology. Named `initialise` in the
     // span so a subscriber (or a dashboard) reads the same across both engines.
     /// Turn the wired graph into a [`Runner`]: the one-shot pass that computes
-    /// the reverse adjacency lists, the `layer` sort keys and the seed set the
-    /// sparse dispatch loop needs. Consumes the builder — wiring is over.
+    /// the reverse adjacency lists and the seed set the sparse dispatch loop
+    /// needs. Consumes the builder — wiring is over.
     #[cfg_attr(
         feature = "instrument-initialise",
         tracing::instrument(skip_all, name = "initialise")
@@ -2582,48 +2580,35 @@ impl Builder {
         //     membership bitmap tested against `Kernel::due`. Seeding is
         //     therefore O(#fired), not O(#sources) and not O(N).
         //
-        // Dispatch orders the per-cycle work set by ascending node **index**
-        // (see `Runner::run`). Wiring order is a valid topological order over
+        // Dispatch runs the per-cycle work set in ascending node **index**
+        // (see `Runner::drain_cycle`). Wiring order is a valid topological order over
         // *all* edges — active and passive — since the fluent API forces a
         // stream to exist before it is referenced, so index order processes
         // every node after everything it reads. That is what lets passive
         // reads (e.g. `sample` of a `delay`ed slot) observe the same value the
         // old full-index sweep produced, without tracking passive edges here.
         //
-        // The work set drains by ascending **`(layer, index)`** (see
-        // `Runner::run`), where `layer[i]` is the longest path to `i` over
-        // *all* upstream edges — active and passive. This is legacy wingfoil's
-        // layer-order dispatch (`dirty_nodes_by_layer`, `graph.rs:205`); for a
-        // statically wired graph index order is already a valid layer order, so
-        // `(layer, index)` is a linear extension of the read relation identical
-        // to the old pure-index order (the `Dispatch::FullSweep` oracle pins
-        // this). The explicit `layer` is what lets *dynamic* additions splice a
-        // new node beneath an existing lower-indexed caller: `fix_layers` bumps
-        // the caller's layer above the new node so it still drains after it —
-        // the reorder index order alone cannot express.
+        // The sort key is therefore the node's `rank`, which starts out as its
+        // index and only departs from it when a *dynamic* splice puts a node
+        // beneath a caller wired before it — see `Runner::rank`.
         let n = self.nodes.len();
         let mut active_downs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut passive_downs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut always_nodes: Vec<usize> = Vec::new();
         let mut is_seed: Vec<bool> = vec![false; n];
-        let mut layer: Vec<usize> = vec![0; n];
         for i in 0..n {
-            let mut lyr = 0usize;
             for &u in &self.nodes[i].active_ups {
+                debug_assert!(u < i, "node {i} reads node {u}, which is wired after it");
                 active_downs[u].push(i);
-                lyr = lyr.max(layer[u] + 1);
             }
-            // Passive edges do not propagate ticks (absent from `active_downs`)
-            // but still raise the layer: a passive reader must drain after the
-            // value it reads, exactly as legacy counts every upstream
-            // (`graph.rs:794`). Index order is topological over all edges, so
-            // `layer[u]` is already final here. `passive_downs` is the reverse,
-            // used only by a dynamic `fix_layers`.
+            // Passive edges do not propagate ticks, so they are absent from
+            // `active_downs`; index order already runs a passive reader after
+            // the value it reads. The reverse list is kept only so a dynamic
+            // removal can unlink it.
             for &u in &self.nodes[i].passive_ups {
+                debug_assert!(u < i, "node {i} reads node {u}, which is wired after it");
                 passive_downs[u].push(i);
-                lyr = lyr.max(layer[u] + 1);
             }
-            layer[i] = lyr;
             let act = self.nodes[i].activation;
             if act.always {
                 always_nodes.push(i);
@@ -2648,59 +2633,111 @@ impl Builder {
             has_marks: self.has_marks,
             always_nodes,
             is_seed,
-            layer,
+            rank: (0..n).collect(),
+            order: (0..n).collect(),
             dispatch: Dispatch::default(),
             timer: TimerPolicy::default(),
             re_runnable: self.re_runnable,
             has_run: false,
             node_visits: 0,
-            layer_visits: 0,
+            scan_steps: 0,
             async_rt: self.async_rt,
         }
     }
 }
 
-/// Lowest layer `>= from` (and `<= max`) whose bucket holds work, per the
-/// `occupied` bitmask — one bit per layer, set when a node is enqueued into that
-/// layer's bucket and cleared when the bucket is drained.
+/// The nodes still to run this cycle, as a bitmask over dispatch
+/// [`rank`](Runner::rank) with a summary level above it: bit `r` of `words` is
+/// set when the node of rank `r` is dirty, bit `w` of `summary` when `words[w]`
+/// is non-zero.
 ///
-/// This is what keeps the drain off an `O(depth)` walk of empty buckets: one
-/// word test clears 64 layers at a time, so a deep-but-quiet graph costs
-/// `depth/64` rather than `depth` per cycle. `from` may exceed `max` (the drain
-/// has passed the deepest active layer), which reads as "nothing left".
-/// `steps` counts each word examined, so callers can account for the scan's real
-/// cost — see [`Runner::layer_visits`]. It is what makes the depth gate able to
-/// tell a bitmask scan from a walk of every bucket: both open the same buckets,
-/// but the walk examines 64x more to find them.
-fn next_occupied_layer(
-    occupied: &[u64],
-    from: usize,
-    max: usize,
-    steps: &mut u64,
-) -> Option<usize> {
-    if from > max {
-        return None;
+/// Popping the lowest set bit *is* the dispatch order, so there is nothing to
+/// sort, and setting a bit twice is a no-op, so a recombining node needs no
+/// separate already-queued guard. A push or a pop touches one word at each
+/// level. The summary is what keeps the scan off the graph size: a step over
+/// one zero summary word skips 4096 quiet nodes.
+///
+/// Not a binary heap: that costs an `O(log active)` push and pop per *node*, on
+/// every shape including the dense ones.
+#[derive(Default)]
+struct DirtySet {
+    words: Vec<u64>,
+    summary: Vec<u64>,
+}
+
+impl DirtySet {
+    fn new(n: usize) -> Self {
+        let mut set = Self::default();
+        set.grow(n);
+        set
     }
-    let last_word = max >> 6;
-    let mut w = from >> 6;
-    // Mask off the bits below `from` in the first word — those layers are behind
-    // the drain. `from & 63` is in `0..64`, so the shift is always in range.
-    let mut word = occupied[w] & (!0u64 << (from & 63));
-    loop {
-        *steps += 1;
-        if word != 0 {
-            return Some((w << 6) | word.trailing_zeros() as usize);
+
+    /// Make room for ranks `0..n`. Never shrinks, and keeps the bits it holds.
+    fn grow(&mut self, n: usize) {
+        let words = n.div_ceil(64);
+        if self.words.len() < words {
+            self.words.resize(words, 0);
+            self.summary.resize(words.div_ceil(64), 0);
         }
-        w += 1;
-        if w > last_word {
-            return None;
+    }
+
+    #[inline]
+    fn insert(&mut self, rank: usize) {
+        let w = rank >> 6;
+        self.words[w] |= 1u64 << (rank & 63);
+        self.summary[w >> 6] |= 1u64 << (w & 63);
+    }
+
+    /// Remove and return the lowest rank held. `next` is the caller's cursor,
+    /// zero at the start of a cycle and one past the last rank popped after
+    /// that; a drain only inserts ranks above the one it popped, so everything
+    /// behind the cursor is empty. `steps` counts summary words examined, plus
+    /// one for a pop that needed none — see [`Runner::scan_steps`].
+    ///
+    /// **Trying `next` itself before scanning is what makes this fast**, and
+    /// not for the instructions it saves. A rank read out of the bitmask is
+    /// *data*-dependent on the stores the last node's inserts just made, so the
+    /// CPU cannot start one node until the one before has marked its
+    /// downstreams. A guess checked by a branch is only *control*-dependent, so
+    /// when it predicts well, and consecutive ranks are the common case in a
+    /// busy region, the two overlap. Without it the `fan_in_*` and `fanout`
+    /// benches ran 1.5-1.9x slower.
+    #[inline]
+    fn pop(&mut self, next: &mut usize, steps: &mut u64) -> Option<usize> {
+        let guess = *next;
+        let rank = match self.words.get(guess >> 6) {
+            Some(word) if word & (1u64 << (guess & 63)) != 0 => {
+                *steps += 1;
+                guess
+            }
+            _ => self.lowest(guess >> 12, steps)?,
+        };
+        let w = rank >> 6;
+        self.words[w] &= !(1u64 << (rank & 63));
+        if self.words[w] == 0 {
+            self.summary[w >> 6] &= !(1u64 << (w & 63));
         }
-        word = occupied[w];
+        *next = rank + 1;
+        Some(rank)
+    }
+
+    /// The lowest rank held, looking from summary word `from` up.
+    #[inline]
+    fn lowest(&self, from: usize, steps: &mut u64) -> Option<usize> {
+        for (s, &summary) in self.summary.iter().enumerate().skip(from) {
+            *steps += 1;
+            if summary != 0 {
+                let w = (s << 6) | summary.trailing_zeros() as usize;
+                return Some((w << 6) | self.words[w].trailing_zeros() as usize);
+            }
+        }
+        None
     }
 }
 
 /// Which dispatch strategy [`Runner::run`] uses. Both produce **identical**
-/// observable results; they differ only in per-cycle cost.
+/// observable results, side-effect order included; they differ only in
+/// per-cycle cost.
 ///
 /// [`Sparse`](Dispatch::Sparse) — the default and production path — drives a
 /// dirty-list seeded from the tick frontier, so per-cycle work is proportional
@@ -2718,18 +2755,16 @@ pub enum Dispatch {
     FullSweep,
 }
 
-/// Executes a wired graph. Dispatch is a sparse dirty-list — legacy wingfoil's
-/// `dirty_nodes_by_layer` model — so per-cycle work is proportional to the
-/// nodes that actually fire, not the graph size `N`. Each cycle seeds a work
+/// Executes a wired graph. Dispatch is a sparse dirty-list, so per-cycle work
+/// is proportional to the nodes that actually fire, not the graph size `N`. Each cycle seeds a work
 /// set from the frontier ([`always_nodes`](Runner::always_nodes) busy-poll ops
 /// plus the kernel's [`due`](Kernel::due) list), then propagates the
 /// tick frontier forward: a node that ticks marks its active downstream
 /// neighbours ([`active_downs`](Runner::active_downs)) dirty. The work set is
-/// drained in ascending **`(layer, index)`** order ([`layer`](Runner::layer) =
-/// longest path over active *and* passive edges), so each node fires exactly
-/// once after everything it reads — glitch-free, single-fire, and
-/// byte-identical to the previous full-index sweep, which index order alone
-/// already satisfied on a static graph.
+/// drained in ascending [`rank`](Runner::rank) — wiring order, for a graph
+/// nothing was spliced into — so each node fires exactly once after everything
+/// it reads: glitch-free, single-fire, and in the same order as the full-index
+/// sweep.
 ///
 /// # Not `Send`
 ///
@@ -2757,9 +2792,8 @@ pub struct Runner {
     active_downs: Vec<Vec<usize>>,
     /// `passive_downs[i]` = nodes that *passively* read `i` (reverse of
     /// `passive_ups`). Never used for tick propagation — only so a dynamic
-    /// `fix_layers` can raise a passive reader's layer when the node it reads is
-    /// relayered (legacy propagates through every downstream, active or
-    /// passive). Inert unless the graph is mutated at runtime.
+    /// removal can unlink the node from its passive readers. Inert unless the
+    /// graph is mutated at runtime.
     #[cfg_attr(not(feature = "dynamic-graph"), allow(dead_code))]
     passive_downs: Vec<Vec<usize>>,
     /// `removed[i]` — a tombstone set when a node is deleted at runtime
@@ -2799,11 +2833,19 @@ pub struct Runner {
     /// (`always` or callback-activated). A dynamically removed node's flag is
     /// cleared, so a stale schedule left in the kernel cannot resurrect it.
     is_seed: Vec<bool>,
-    /// `layer[i]` = longest path to `i` over all upstream edges (active and
-    /// passive); the primary sparse-dispatch sort key. `(layer, index)` is a
-    /// valid topological order that survives dynamic edge splices (which index
-    /// order alone cannot — see [`build`](Builder::build) and `fix_layers`).
-    layer: Vec<usize>,
+    /// `rank[i]` — node `i`'s position in a cycle: the work set runs in
+    /// ascending rank. For a statically wired graph it is the index, i.e.
+    /// wiring order, which every edge already respects.
+    ///
+    /// Only a runtime splice breaks that, by making a node read one appended
+    /// after it. A node added at runtime starts at the end; splicing it beneath
+    /// a caller moves it, and whatever it reads that also sits after the caller,
+    /// to just before the caller (`rank_before_reader`). Everything else keeps
+    /// its relative order, so the statically wired nodes still run in wiring
+    /// order unless one of *them* is what has to move.
+    rank: Vec<usize>,
+    /// The inverse of [`rank`](Self::rank): `order[r]` is the node of rank `r`.
+    order: Vec<usize>,
     /// Which dispatch loop `run` uses. `Sparse` by default; see [`Dispatch`].
     dispatch: Dispatch,
     /// How a realtime run waits out the gap to the next scheduled callback.
@@ -2821,10 +2863,9 @@ pub struct Runner {
     /// Accumulated once per cycle (`O(1)`, not per node), so it costs nothing
     /// on the hot path.
     node_visits: u64,
-    /// Cumulative count of *layer visits* — buckets the drain actually opened.
-    /// The depth-term counterpart of `node_visits`; see
-    /// [`layer_visits`](Runner::layer_visits).
-    layer_visits: u64,
+    /// Cumulative count of dirty-set words examined to find the next node; see
+    /// [`scan_steps`](Runner::scan_steps).
+    scan_steps: u64,
     /// The graph-owned async runtime (or caller override), moved here from the
     /// [`Builder`] at [`build`](Builder::build). **Declared last on purpose:**
     /// Rust drops fields top-to-bottom, so `nodes` — and any offloaded sink whose
@@ -2934,7 +2975,7 @@ impl Runner {
         }
         self.has_run = true;
         self.node_visits = 0;
-        self.layer_visits = 0;
+        self.scan_steps = 0;
         Ok(())
     }
 
@@ -3110,8 +3151,8 @@ impl Runner {
         self
     }
 
-    /// The sparse dirty-list dispatch loop. Seeds the tick frontier into an
-    /// index-ordered min-heap and drains it, propagating ticks through
+    /// The sparse dirty-list dispatch loop. Seeds the tick frontier into a
+    /// [`DirtySet`] and drains it, propagating ticks through
     /// [`active_downs`](Runner::active_downs); per-cycle work is proportional to
     /// the nodes that fire. Returns the first cycle error, or `None` if the run
     /// reached its bound cleanly.
@@ -3119,37 +3160,18 @@ impl Runner {
         let n = self.nodes.len();
         let mut dirty = vec![false; n];
         // Sparse dirty-list scratch, allocated once and reused every cycle:
-        //   * `buckets` — the dirty work set as per-layer vectors (legacy's
-        //     `dirty_nodes_by_layer`), indexed by `layer[i]` and drained in
-        //     ascending layer order. Every active downstream has a strictly
-        //     greater layer than its upstream, so a bucket never grows once its
-        //     layer is reached and each node fires exactly once after everything
-        //     it reads. Bucketing by `layer` (not raw index) keeps that invariant
-        //     after a dynamic splice bumps a caller's layer above a newly added
-        //     upstream. `layer[i] < n`, so `n` buckets suffice.
-        //   * `node_dirty[i]` — guards a recombine node against being enqueued
-        //     twice, so it fires exactly once per cycle.
-        //   * `fired` — every node cycled this tick; the per-cycle `ticked` and
-        //     `node_dirty` resets touch only these, not all `N`, so per-cycle
-        //     work stays proportional to the active node count.
-        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-        // One bit per layer, marking which buckets hold work — see
-        // `next_occupied_layer`. All-zero on entry and exit of every cycle.
-        let mut occupied: Vec<u64> = vec![0; n.div_ceil(64).max(1)];
-        let mut node_dirty = vec![false; n];
+        //   * `work` — the nodes still to run this cycle, by rank.
+        //   * `fired` — every node cycled this tick; the per-cycle `ticked`
+        //     reset touches only these, not all `N`, so per-cycle work stays
+        //     proportional to the active node count.
+        let mut work = DirtySet::new(n);
         let mut fired: Vec<usize> = Vec::new();
         // Check `finished` *before* `begin_cycle` parks: a channel that received
         // `EndOfStream` in the previous cycle ends the run now, rather than
         // waiting for the bound while a live sender clone keeps the waker
         // channel connected.
         while !self.finished.get() && kernel.begin_cycle(&mut dirty) {
-            if let Some(e) = self.drain_cycle(
-                kernel,
-                &mut buckets,
-                &mut occupied,
-                &mut node_dirty,
-                &mut fired,
-            ) {
+            if let Some(e) = self.drain_cycle(kernel, &mut work, &mut fired) {
                 return Some(e);
             }
             kernel.end_cycle(&mut dirty);
@@ -3161,29 +3183,24 @@ impl Runner {
     /// [`run_cycles_sparse`](Runner::run_cycles_sparse) and (behind
     /// `dynamic-graph`) [`run_dynamic`](Runner::run_dynamic). `dirty` was filled
     /// by `kernel.begin_cycle`; the scratch buffers are reused across cycles and
-    /// must be empty (`fired`, and every `buckets` entry) / sized to the node
-    /// count and all-false (`node_dirty`) on entry, and are restored to that
-    /// state on a clean return. On a cycle error the buffers are left as-is (the
-    /// run aborts, so they are not reused). Returns the first cycle error, or
-    /// `None`.
+    /// must be empty, with `work` sized to the node count, on entry, and are
+    /// restored to that state on a clean return. On a cycle error they are left
+    /// as-is (the run aborts, so they are not reused). Returns the first cycle
+    /// error, or `None`.
     fn drain_cycle(
         &mut self,
         kernel: &mut Kernel,
-        buckets: &mut [Vec<usize>],
-        occupied: &mut [u64],
-        node_dirty: &mut [bool],
+        work: &mut DirtySet,
         fired: &mut Vec<usize>,
     ) -> Option<anyhow::Error> {
         cycle_span!();
-        // Seed the frontier into per-layer buckets: `always` ops fire
+        // Seed the frontier into the work set: `always` ops fire
         // unconditionally; callback-activated ops (tickers, `delay` pops,
         // feedback source, channel replay) fire only when the kernel marked them
         // dirty this cycle — and the kernel hands those over directly, so this
         // costs the size of the frontier rather than a walk of every node that
-        // *could* be on it. Everything else reaches a bucket by downstream
-        // propagation below. `max_layer` tracks the deepest active layer so the
-        // drain scans only `0..=max_layer`, not all `N` buckets.
-        let mut max_layer = 0usize;
+        // *could* be on it. Everything else reaches the work set by downstream
+        // propagation below.
         // `is_seed` is the membership test the old walk got for free from its
         // seed list: it rejects a node the kernel marked but that dispatch must
         // not seed — a dynamically removed node whose stale schedule is still
@@ -3194,115 +3211,64 @@ impl Runner {
             .copied()
             .chain(kernel.due().iter().copied().filter(|&i| self.is_seed[i]));
         for i in frontier {
-            if !node_dirty[i] {
-                node_dirty[i] = true;
-                let l = self.layer[i];
-                buckets[l].push(i);
-                occupied[l >> 6] |= 1u64 << (l & 63);
-                max_layer = max_layer.max(l);
-            }
+            work.insert(self.rank[i]);
         }
-        // Drain layer by layer in ascending order (legacy's
-        // `dirty_nodes_by_layer`). A node that ticks marks its active downstream
-        // neighbours — all at strictly higher layers, so their bucket has not
-        // been reached yet — propagating the tick frontier. A bucket therefore
-        // never grows once its own layer is processed, so draining it fully is
-        // safe and each node fires exactly once after everything it reads.
-        // Sorting each bucket by index reproduces legacy's within-layer wiring
-        // order (byte-identical to the full-index sweep).
-        //
-        // The *occupied* layers are found through `occupied`, a bitmask with one
-        // bit per layer, rather than by walking `0..=max_layer` and testing each
-        // bucket. That walk made per-cycle cost `O(active + depth)`, which a deep
-        // graph pays every cycle even when almost none of it fires — and back when
-        // `fan` left-folded its branches into a merge chain, a wide fan-in *was*
-        // deep (see Phase 4.5 in `docs/planning/port-plan.md`; `fan` now fans in
-        // through one `merge_n`, but depth is still cheap to build by hand).
-        // Scanning the mask skips 64 empty layers per word test, leaving
-        // `O(active + depth/64)`.
-        //
-        // Deliberately a bitmask and not a heap of occupied layers: a heap would
-        // be `O(active log active)` with a push/pop *per layer*, and on a linear
-        // chain every layer holds one node — reintroducing the per-node heap
-        // traffic whose removal is what closed the `fanout` gap against legacy.
-        // The mask adds one branchless bit-set per enqueue and nothing per node.
+        // Drain in ascending rank. A node that ticks marks its active downstream
+        // neighbours, all of higher rank, so the drain has not passed them yet
+        // and each node fires exactly once after everything it reads.
         let mut scan_steps = 0u64;
-        let mut l = 0usize;
-        while let Some(next) = next_occupied_layer(occupied, l, max_layer, &mut scan_steps) {
-            l = next;
-            scan_steps += 1;
-            // Clear the bit up front: pushes during this layer's drain all go to
-            // strictly higher layers, so nothing can re-occupy `l` behind us.
-            occupied[l >> 6] &= !(1u64 << (l & 63));
-            // Move the layer's work out so downstream pushes (all to higher
-            // layers) cannot alias it; the emptied allocation is returned below
-            // for reuse next cycle.
-            let mut current = std::mem::take(&mut buckets[l]);
-            current.sort_unstable();
-            for &i in &current {
-                // Braced so the per-node span (when enabled) closes on the
-                // node's own `cycle`, not on the downstream marking below.
-                let did = {
-                    cycle_node_span!(i, self.nodes[i].label);
-                    match (self.nodes[i].cycle)(kernel) {
-                        Ok(did) => did,
-                        Err(e) => {
-                            let label = self.nodes[i].label;
-                            return Some(e.context(format!("node {i} ({label}) cycle")));
-                        }
-                    }
-                };
-                // `ticked[i]` must be visible to downstreams that read it
-                // (`merge` tie-break, `delay` first-value seeding) before they
-                // fire; layer order guarantees every node `i` reads has already
-                // set its flag.
-                self.ticked.borrow_mut()[i] = did;
-                fired.push(i);
-                if did {
-                    for &d in &self.active_downs[i] {
-                        if !node_dirty[d] {
-                            node_dirty[d] = true;
-                            let dl = self.layer[d];
-                            buckets[dl].push(d);
-                            occupied[dl >> 6] |= 1u64 << (dl & 63);
-                            max_layer = max_layer.max(dl);
-                        }
+        let mut next = 0usize;
+        while let Some(rank) = work.pop(&mut next, &mut scan_steps) {
+            let i = self.order[rank];
+            // Braced so the per-node span (when enabled) closes on the
+            // node's own `cycle`, not on the downstream marking below.
+            let did = {
+                cycle_node_span!(i, self.nodes[i].label);
+                match (self.nodes[i].cycle)(kernel) {
+                    Ok(did) => did,
+                    Err(e) => {
+                        let label = self.nodes[i].label;
+                        return Some(e.context(format!("node {i} ({label}) cycle")));
                     }
                 }
-                // Same-cycle routing: a `demux` parent marks a chosen,
-                // already-wired child (strictly higher layer, so its bucket is
-                // still ahead in the drain) to fire this cycle — even though the
-                // parent itself did not tick.
-                if self.has_marks {
-                    let mut marks = self.marks.borrow_mut();
-                    for target in marks.drain(..) {
-                        if !node_dirty[target] {
-                            node_dirty[target] = true;
-                            let tl = self.layer[target];
-                            buckets[tl].push(target);
-                            occupied[tl >> 6] |= 1u64 << (tl & 63);
-                            max_layer = max_layer.max(tl);
-                        }
-                    }
+            };
+            // `ticked[i]` must be visible to downstreams that read it
+            // (`merge` tie-break, `delay` first-value seeding) before they
+            // fire; rank order guarantees every node `i` reads has already
+            // set its flag.
+            self.ticked.borrow_mut()[i] = did;
+            fired.push(i);
+            if did {
+                for &d in &self.active_downs[i] {
+                    debug_assert!(self.rank[d] > rank, "node {d} ranked before node {i}");
+                    work.insert(self.rank[d]);
                 }
             }
-            current.clear();
-            buckets[l] = current;
-            l += 1;
+            // Same-cycle routing: a `demux` parent marks a chosen,
+            // already-wired child (which reads the parent, so ranks after it)
+            // to fire this cycle — even though the parent itself did not tick.
+            if self.has_marks {
+                for target in self.marks.borrow_mut().drain(..) {
+                    debug_assert!(
+                        self.rank[target] > rank,
+                        "marked node {target} already passed"
+                    );
+                    work.insert(self.rank[target]);
+                }
+            }
         }
         // Per-cycle visit accounting for the perf gate: the seed scan plus the
         // nodes actually drained. Both terms are the sparse engine's real
         // per-cycle cost drivers — neither mentions `N`, which is exactly the
         // property `sparse_work_is_independent_of_graph_size` pins.
         self.node_visits += (self.always_nodes.len() + kernel.due().len() + fired.len()) as u64;
-        self.layer_visits += scan_steps;
-        // Reset only the nodes we touched (all buckets are empty again),
+        self.scan_steps += scan_steps;
+        // Reset only the nodes we touched (the work set is empty again),
         // keeping the per-cycle reset sparse.
         {
             let mut t = self.ticked.borrow_mut();
             for &i in &*fired {
                 t[i] = false;
-                node_dirty[i] = false;
             }
         }
         fired.clear();
@@ -3310,8 +3276,8 @@ impl Runner {
     }
 
     /// The original full topological sweep, retained as a reference oracle:
-    /// every cycle it walks **all** nodes in wiring order and runs those whose
-    /// active upstream ticked (or which the kernel marked dirty) — `O(N)` per
+    /// every cycle it walks **all** nodes in [`rank`](Runner::rank) order
+    /// (wiring order) and runs those whose active upstream ticked (or which the kernel marked dirty) — `O(N)` per
     /// cycle regardless of how many nodes fire. Observably identical to
     /// [`run_cycles_sparse`](Runner::run_cycles_sparse); kept for differential
     /// testing and benchmarking (see [`Dispatch`]).
@@ -3333,7 +3299,8 @@ impl Runner {
             // kernel's `end_cycle`.
             {
                 cycle_span!();
-                for (i, node) in self.nodes.iter_mut().enumerate() {
+                for &i in &self.order {
+                    let node = &mut self.nodes[i];
                     let due = node.activation.always
                         || (node.activation.callback_activated() && dirty[i])
                         || marked[i]
@@ -3422,24 +3389,21 @@ impl Runner {
         self.nodes.len()
     }
 
-    /// Layer-scan steps performed by the most recent [`run`](Runner::run) — the
-    /// depth-term counterpart of [`node_visits`](Runner::node_visits).
+    /// Scan steps performed by the most recent [`run`](Runner::run) — what the
+    /// drain spent *finding* nodes, where [`node_visits`](Runner::node_visits)
+    /// counts the nodes found.
     ///
-    /// Counts the work the drain does to *find and open* its layers: one per
-    /// bucket opened, plus one per word examined while looking for the next
-    /// occupied layer. The second term is the point. Opening buckets is
-    /// unavoidable and identical under any strategy; what distinguishes them is
-    /// how much is examined to find those buckets. Walking `0..=max_layer` tests
-    /// every layer, so quiet depth costs `depth` per cycle; scanning the
-    /// occupied-layer bitmask clears 64 layers per word, so it costs `depth/64`.
-    /// A gate can tell those apart only if the examining is counted.
+    /// One per summary word examined: one for each node popped, which any
+    /// strategy pays, plus one for each 4096 quiet nodes stepped over. A drain
+    /// that tested every node or every quiet layer would show up here as a
+    /// count that tracks the graph rather than its activity.
     ///
     /// Reset at the start of each run, like `node_visits`.
     ///
     /// Hidden: an engine-observability hook for the perf gates, not public API.
     #[doc(hidden)]
-    pub fn layer_visits(&self) -> u64 {
-        self.layer_visits
+    pub fn scan_steps(&self) -> u64 {
+        self.scan_steps
     }
 
     /// Current value of a node's output slot.
@@ -3459,13 +3423,12 @@ impl Runner {
 
 // ---- Runtime graph dynamism (feature `dynamic-graph`) ----------------------
 //
-// Runtime add/splice on the live interpreted graph. Built on the always-on
-// layered `(layer, index)` dispatch: because dispatch order is a `layer` key
-// (not raw node index), a new node can be appended at the end of the `nodes`
-// vec (highest index) and *spliced beneath* an existing lower-indexed caller —
-// `fix_layers` lifts the caller's layer above the new node so it still drains
-// after it, the reorder legacy wingfoil does with its own `layer`/`fix_layers`
-// (`graph.rs:1149`) and index order alone cannot express.
+// Runtime add/splice on the live interpreted graph. Dispatch runs by `rank`, not
+// raw node index, so a new node can be appended at the end of the `nodes` vec
+// (highest index) and *spliced beneath* an existing lower-indexed caller —
+// `rank_before_reader` moves the new node, and anything it reads that sits
+// after the caller, to just before the caller. Index order alone cannot
+// express that.
 //
 // `run_dynamic` mirrors `run` but hands a mutation scope to a caller-supplied
 // hook at each cycle boundary — the exact point legacy applies its staged
@@ -3480,12 +3443,11 @@ impl Runner {
 
 #[cfg(feature = "dynamic-graph")]
 impl Runner {
-    /// Longest-path dispatch layer of a node — the first component of the
-    /// `(layer, index)` sort key. Exposed for dynamism tests that assert
-    /// `fix_layers` re-sorted a spliced node correctly.
+    /// A node's dispatch [`rank`](Runner::rank). Exposed for dynamism tests that
+    /// assert a splice re-ordered correctly.
     #[doc(hidden)]
-    pub fn layer_of<T>(&self, h: impl AsHandle<T>) -> usize {
-        self.layer[h.as_handle().index()]
+    pub fn rank_of<T>(&self, h: impl AsHandle<T>) -> usize {
+        self.rank[h.as_handle().index()]
     }
 
     /// Run the graph like [`run`](Runner::run), but call `between` at every
@@ -3537,9 +3499,7 @@ impl Runner {
             // Scratch is reused across cycles and regrown as nodes are appended.
             // `dirty` is sized to the current node count each cycle (the kernel
             // marks due callbacks into it by index).
-            let mut buckets: Vec<Vec<usize>> = Vec::new();
-            let mut occupied: Vec<u64> = Vec::new();
-            let mut node_dirty: Vec<bool> = Vec::new();
+            let mut work = DirtySet::default();
             let mut fired: Vec<usize> = Vec::new();
             // The kernel's dirty flags. Grown (never reallocated per cycle) as
             // nodes are appended, and left all-false by every `end_cycle`, so a
@@ -3552,32 +3512,14 @@ impl Runner {
             let mut cycles: u64 = 0;
             loop {
                 let n = self.nodes.len();
-                if node_dirty.len() < n {
-                    node_dirty.resize(n, false);
-                }
+                work.grow(n);
                 if dirty.len() < n {
                     dirty.resize(n, false);
-                }
-                // `layer[i] < n`, so `n` buckets always suffice; regrow as nodes
-                // are appended (splices only add layers at the top).
-                if buckets.len() < n {
-                    buckets.resize_with(n, Vec::new);
-                }
-                // Same for the occupied-layer mask: dynamic splices only add
-                // layers at the top, so growing it preserves the set bits.
-                if occupied.len() < n.div_ceil(64) {
-                    occupied.resize(n.div_ceil(64), 0);
                 }
                 if self.finished.get() || !kernel.begin_cycle(&mut dirty) {
                     break;
                 }
-                if let Some(e) = self.drain_cycle(
-                    &mut kernel,
-                    &mut buckets,
-                    &mut occupied,
-                    &mut node_dirty,
-                    &mut fired,
-                ) {
+                if let Some(e) = self.drain_cycle(&mut kernel, &mut work, &mut fired) {
                     first_err = Some(e);
                     break;
                 }
@@ -3648,8 +3590,8 @@ impl Runner {
 
     /// Append a node to the *live* graph, growing every parallel structure the
     /// sparse engine keeps (`nodes`, `ticked`, `active_downs`, `passive_downs`,
-    /// `layer`, `is_seed`, and `always_nodes` if it busy-polls) and wiring its
-    /// reverse edges + layer. `active_ups`/`passive_ups` reference existing
+    /// `rank`/`order`, `is_seed`, and `always_nodes` if it busy-polls) and wiring
+    /// its reverse edges. It ranks last. `active_ups`/`passive_ups` reference existing
     /// (lower-index) nodes, so no existing node's order changes — pure append.
     fn rt_append_node(
         &mut self,
@@ -3661,14 +3603,11 @@ impl Runner {
         start: LifecycleFn,
     ) -> usize {
         let idx = self.nodes.len();
-        let mut lyr = 0usize;
         for &u in &active_ups {
             self.active_downs[u].push(idx);
-            lyr = lyr.max(self.layer[u] + 1);
         }
         for &u in &passive_ups {
             self.passive_downs[u].push(idx);
-            lyr = lyr.max(self.layer[u] + 1);
         }
         self.nodes.push(NodeRt {
             active_ups,
@@ -3688,7 +3627,8 @@ impl Runner {
         self.active_downs.push(Vec::new());
         self.passive_downs.push(Vec::new());
         self.removed.push(false);
-        self.layer.push(lyr);
+        self.rank.push(self.order.len());
+        self.order.push(idx);
         if activation.always {
             self.always_nodes.push(idx);
         }
@@ -3698,13 +3638,13 @@ impl Runner {
     }
 
     /// Splice an edge from existing `new` into existing `caller`, then
-    /// re-establish layer order. An active edge (`active`) records
+    /// re-establish dispatch order. An active edge (`active`) records
     /// `caller`→`active_ups` + the reverse `active_downs[new]` so `new`'s tick
     /// re-fires `caller`; a passive edge records `passive_ups`/`passive_downs`
-    /// only. `caller` may now depend on a *higher-indexed* `new`, so
-    /// `fix_layers` lifts its layer above `new` — the reorder only the
-    /// `(layer, index)` key can dispatch.
+    /// only. `caller` may now depend on a *higher-ranked* `new`, so
+    /// `rank_before_reader` moves `new` ahead of it first.
     fn splice_upstream(&mut self, caller: usize, new: usize, active: bool) {
+        self.rank_before_reader(new, caller);
         if active {
             self.nodes[caller].active_ups.push(new);
             self.active_downs[new].push(caller);
@@ -3712,36 +3652,61 @@ impl Runner {
             self.nodes[caller].passive_ups.push(new);
             self.passive_downs[new].push(caller);
         }
-        self.fix_layers(caller);
     }
 
-    /// Recompute `start`'s layer from its upstreams (active *and* passive) and
-    /// propagate any increase to every node that reads it (active *and*
-    /// passive downstreams), iterative BFS. Port of legacy's `fix_layers`
-    /// (`graph.rs:1149`): after splicing a new upstream into an existing
-    /// caller, this lifts the caller — and anything reading it — above the new
-    /// node so `(layer, index)` dispatch still drains each node after
-    /// everything it reads.
-    fn fix_layers(&mut self, start: usize) {
-        let mut queue: VecDeque<usize> = VecDeque::new();
-        queue.push_back(start);
-        while let Some(node) = queue.pop_front() {
-            let required = self.nodes[node]
+    /// Give `new` a rank below `caller`'s, so `caller` can read it: `new`, and
+    /// everything it reads (transitively, active *and* passive) that ranks after
+    /// `caller`, moves to just before `caller`. Both the nodes that move and the
+    /// nodes they move past keep their relative order. A no-op when `new`
+    /// already ranks first.
+    ///
+    /// Costs `O(nodes ranked after caller)`, at a cycle boundary. That does not
+    /// grow with splices already done: their nodes rank before the caller.
+    ///
+    /// # Panics
+    ///
+    /// If `new` already reads `caller`, since the splice would close a cycle and
+    /// no order could serve it.
+    fn rank_before_reader(&mut self, new: usize, caller: usize) {
+        let (lo, hi) = (self.rank[caller], self.rank[new]);
+        if hi < lo {
+            return;
+        }
+        // `moves[r - lo]`: the node of rank `r` is `new` or upstream of it. An
+        // upstream ranks below its reader, so nothing past `hi` can qualify, and
+        // one below `lo` cannot lead back up to `caller`.
+        let mut moves = vec![false; hi - lo + 1];
+        moves[hi - lo] = true;
+        let mut stack = vec![new];
+        while let Some(node) = stack.pop() {
+            for &u in self.nodes[node]
                 .active_ups
                 .iter()
                 .chain(self.nodes[node].passive_ups.iter())
-                .map(|&u| self.layer[u])
-                .max()
-                .map_or(0, |m| m + 1);
-            if required > self.layer[node] {
-                self.layer[node] = required;
-                for &d in self.active_downs[node]
-                    .iter()
-                    .chain(self.passive_downs[node].iter())
-                {
-                    queue.push_back(d);
+            {
+                let r = self.rank[u];
+                if r >= lo && !std::mem::replace(&mut moves[r - lo], true) {
+                    stack.push(u);
                 }
             }
+        }
+        assert!(
+            !moves[0],
+            "splicing node {new} ({}) upstream of node {caller} ({}) would close a cycle",
+            self.nodes[new].label, self.nodes[caller].label
+        );
+        let region = &self.order[lo..=hi];
+        let pick = |moved: bool| {
+            region
+                .iter()
+                .zip(&moves)
+                .filter(move |&(_, &m)| m == moved)
+                .map(|(&node, _)| node)
+        };
+        let reordered: Vec<usize> = pick(true).chain(pick(false)).collect();
+        for (r, node) in (lo..).zip(reordered) {
+            self.order[r] = node;
+            self.rank[node] = r;
         }
     }
 
@@ -4012,10 +3977,11 @@ impl Extension<'_> {
     }
 
     /// Splice `new` in as an upstream of the existing `caller`. An `active`
-    /// edge re-fires `caller` whenever `new` ticks and lifts `caller`'s layer
-    /// above `new` (via `fix_layers`) so dispatch order stays correct even
-    /// though `caller` has the lower index; a passive edge is read-only but
-    /// still raises the layer.
+    /// edge re-fires `caller` whenever `new` ticks; a passive edge is read-only.
+    /// Either way `new` is moved ahead of `caller` in the dispatch order, along
+    /// with anything `new` reads that ran after `caller`, so `caller` keeps
+    /// reading current values. Nothing else changes order. Panics if `new`
+    /// already depends on `caller`.
     ///
     /// With `recycle = true`, the newly appended region feeding `new` is
     /// scheduled to fire at `time + 1` in dependency order (its attachment
@@ -4137,7 +4103,7 @@ impl Builder {
     ///   under the key;
     /// - when `del` ticks, `on_remove` runs and the key's output node is removed;
     /// - every cycle, `on_tick` folds each tracked member **that ticked this
-    ///   cycle** into `V`. Because each member is an active upstream, the layered
+    ///   cycle** into `V`. Because each member is an active upstream, the
     ///   engine drains the group *after* them, so those reads are the members'
     ///   current values — the fresh-read guarantee dynamic groups depend on.
     ///
@@ -4269,7 +4235,7 @@ impl Builder {
             }
             // Aggregate the members that ticked this cycle. `ticked[live.idx]`
             // and `live.slot` are the member's current tick/value: the member is
-            // an active upstream, so it drained before this node (layer order).
+            // an active upstream, so it drained before this node.
             let mut ticked_any = false;
             {
                 let t = ticked.borrow();
@@ -4362,7 +4328,7 @@ impl Builder {
         );
 
         // `size` children + 1 overflow. Each reads the parent's published value
-        // passively (so its layer sits above the parent and it drains *after*
+        // passively (so it ranks after the parent and drains *after*
         // the mark) but is never triggered by it — only the mark fires it.
         let mut children = Vec::with_capacity(size);
         let mut overflow = None;
@@ -4666,6 +4632,28 @@ mod tests {
         let r2 = b2.build();
 
         let _ = r2.value(h1);
+    }
+
+    /// Across word and summary-word boundaries, with repeats, and with ranks
+    /// inserted ahead of the drain while it runs.
+    #[test]
+    fn dirty_set_pops_in_ascending_rank_and_ends_empty() {
+        let mut set = DirtySet::new(10_000);
+        for r in [9_999, 64, 0, 4_096, 63, 64] {
+            set.insert(r);
+        }
+        let (mut next, mut steps, mut got) = (0, 0, Vec::new());
+        while let Some(r) = set.pop(&mut next, &mut steps) {
+            got.push(r);
+            if r == 64 {
+                set.insert(65);
+                set.insert(8_192);
+            }
+        }
+        assert_eq!(vec![0, 63, 64, 65, 4_096, 8_192, 9_999], got);
+        assert!(set.words.iter().chain(&set.summary).all(|&w| w == 0));
+        // One step per rank popped, one per summary word found empty.
+        assert_eq!(7 + 3, steps);
     }
 
     #[test]
