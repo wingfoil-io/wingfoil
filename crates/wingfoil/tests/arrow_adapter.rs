@@ -26,7 +26,7 @@ use arrow_schema::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use serde::{Deserialize, Serialize};
 use serde_arrow::schema::{SchemaLike, TracingOptions};
 use wingfoil::adapters::arrow::{
-    ArrowReadOptions, ArrowSinkOps, ArrowWriteOptions, TimePartition, arrow_read,
+    ArrowCompression, ArrowReadOptions, ArrowSinkOps, ArrowWriteOptions, TimePartition, arrow_read,
     arrow_read_with_options,
 };
 use wingfoil::prelude::*;
@@ -981,6 +981,212 @@ fn unserializable_record_keeps_earlier_rows() {
             rows,
             [row(1, 0), row(1, 1), row(2, 0), row(2, 2), row(3, 0)],
             "{options:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compression, and files cut short
+// ---------------------------------------------------------------------------
+
+/// A line of a captured text feed: the same keys every time, a few values that
+/// move — what a compressor sees in practice.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Line {
+    text: String,
+}
+
+fn line(n: u64) -> Line {
+    Line {
+        text: format!(
+            r#"{{"channel":"readings","sensor":"unit-{:02}","sequence":{n},"value":{}.{:02},"status":"nominal"}}"#,
+            n * 7 % 12,
+            100 + n * 31 % 17,
+            n * 53 % 100,
+        ),
+    }
+}
+
+/// Write `n` one-row ticks of [`line`]s, the first at graph time zero.
+fn write_lines(path: &Path, n: u32, options: ArrowWriteOptions) {
+    let g = GraphBuilder::new();
+    let _sink = g
+        .ticker(Duration::from_nanos(10))
+        .count()
+        .map(|&n| line(n))
+        .arrow_write_with_options(path, options)
+        .unwrap();
+    g.build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(n))
+        .unwrap();
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct StampedLine {
+    time: i64,
+    text: String,
+}
+
+/// Every line read back through `arrow_read`, with its tick time.
+fn replay_lines(path: &Path) -> Vec<(NanoTime, Line)> {
+    let g = GraphBuilder::new();
+    let acc = arrow_read(&g, path, |l: &StampedLine| NanoTime::new(l.time as u64))
+        .unwrap()
+        .with_time()
+        .accumulate();
+    let mut r = g.build();
+    r.run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)
+        .unwrap();
+    r.value(&acc)
+        .into_iter()
+        .flat_map(|(t, burst)| {
+            burst
+                .into_iter()
+                .map(move |l| (t, Line { text: l.text }))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn expected_lines(n: usize) -> Vec<(NanoTime, Line)> {
+    (0..n as u64)
+        .map(|i| (NanoTime::new(i * 10), line(i + 1)))
+        .collect()
+}
+
+/// Cut a file at **every** byte past its schema message, as a kill part-way
+/// through a write does, and read each prefix back: the batches that are whole
+/// come through, the partial one is dropped, and no cut fails the replay.
+fn every_truncation_reads_back(compression: ArrowCompression) {
+    const TICKS: usize = 3;
+    let path = tmp("whole.arrows");
+    // The length after the schema message, then after each batch: re-encode
+    // the same rows and note where every message ends.
+    let mut ends = Vec::new();
+    for n in 0..=TICKS {
+        let path = tmp("prefix.arrows");
+        let options = ArrowWriteOptions {
+            compression,
+            ..Default::default()
+        };
+        if n == 0 {
+            // A graph that never ticks: the schema message and the marker.
+            let g = GraphBuilder::new();
+            let _sink = g
+                .ticker(Duration::from_nanos(10))
+                .count()
+                .map(|&n| line(n))
+                .arrow_write_with_options(&path, options)
+                .unwrap();
+            drop(g.build());
+            ends.push(std::fs::metadata(&path).unwrap().len() as usize);
+        } else {
+            write_lines(&path, n as u32, options);
+            // Less the eight bytes of end-of-stream marker.
+            ends.push(std::fs::metadata(&path).unwrap().len() as usize - 8);
+        }
+    }
+    let options = ArrowWriteOptions {
+        compression,
+        ..Default::default()
+    };
+    write_lines(&path, TICKS as u32, options);
+    let whole = std::fs::read(&path).unwrap();
+    assert_eq!(whole.len(), ends[TICKS] + 8);
+
+    let mut raw_reader_failures = 0;
+    for cut in ends[0]..=whole.len() {
+        let path = tmp("cut.arrows");
+        std::fs::write(&path, &whole[..cut]).unwrap();
+        let complete = ends[1..].iter().filter(|&&end| end <= cut).count();
+        assert_eq!(
+            replay_lines(&path),
+            expected_lines(complete),
+            "cut at byte {cut} of {}",
+            whole.len()
+        );
+        let raw = StreamReader::try_new(File::open(&path).unwrap(), None).unwrap();
+        raw_reader_failures += usize::from(raw.into_iter().any(|b| b.is_err()));
+        std::fs::remove_file(&path).unwrap();
+    }
+    // Why the adapter has to do this itself: the plain reader refuses most of
+    // these files.
+    assert!(raw_reader_failures > whole.len() / 2);
+}
+
+#[test]
+fn a_file_cut_at_any_byte_reads_back_to_its_last_whole_batch() {
+    every_truncation_reads_back(ArrowCompression::Uncompressed);
+}
+
+/// Damage inside a file is not a short file: the rows after it exist, so the
+/// replay fails rather than ending early.
+#[test]
+fn a_corrupt_batch_with_bytes_after_it_is_still_an_error() {
+    let path = tmp("corrupt.arrows");
+    write_lines(&path, 3, ArrowWriteOptions::default());
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The second message's flatbuffer, found from its text payload backwards:
+    // break the root offset right after a continuation marker and length.
+    let markers: Vec<usize> = bytes
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == [0xff; 4])
+        .map(|(i, _)| i)
+        .collect();
+    let second_batch = markers[2];
+    bytes[second_batch + 8..second_batch + 12].copy_from_slice(&[0x7f; 4]);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let g = GraphBuilder::new();
+    let _rows = arrow_read(&g, &path, |l: &StampedLine| NanoTime::new(l.time as u64)).unwrap();
+    let err = g
+        .build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)
+        .expect_err("the second batch does not parse");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("arrow_read: failed to decode a record batch from"),
+        "{msg}"
+    );
+}
+
+#[cfg(feature = "arrow-zstd")]
+mod compressed {
+    use super::*;
+
+    #[test]
+    fn a_compressed_file_cut_at_any_byte_reads_back_to_its_last_whole_batch() {
+        every_truncation_reads_back(ArrowCompression::Zstd);
+    }
+
+    /// The reader takes no option, the rows are the same, and a batch of many
+    /// repetitive rows shrinks several-fold. The per-tick default does not: the
+    /// framing around a one-row batch outweighs the row.
+    #[test]
+    fn zstd_round_trips_and_shrinks_batched_text() {
+        const TICKS: u32 = 2_048;
+        let size = |compression, flush_every_tick| {
+            let path = tmp("ratio.arrows");
+            let options = ArrowWriteOptions {
+                compression,
+                flush_every_tick,
+                ..Default::default()
+            };
+            write_lines(&path, TICKS, options);
+            assert_eq!(replay_lines(&path), expected_lines(TICKS as usize));
+            std::fs::metadata(&path).unwrap().len()
+        };
+        let batched = size(ArrowCompression::Uncompressed, false);
+        let batched_zstd = size(ArrowCompression::Zstd, false);
+        assert!(batched_zstd * 5 < batched, "{batched_zstd} vs {batched}");
+
+        let per_tick = size(ArrowCompression::Uncompressed, true);
+        let per_tick_zstd = size(ArrowCompression::Zstd, true);
+        assert!(
+            per_tick_zstd * 10 > per_tick * 8,
+            "one-row batches now compress well ({per_tick_zstd} vs {per_tick}): \
+             the module docs say they do not"
         );
     }
 }

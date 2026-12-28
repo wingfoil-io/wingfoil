@@ -91,9 +91,9 @@ serde-aux = { version = "4.7.0", optional = true }
 # arrow-rs sub-crates rather than the `arrow` umbrella (which would add
 # arrow-cast/-csv/-json/-ord/-row/-string for nothing): `arrow-array` /
 # `arrow-schema` are the batch and schema types the adapter builds, and
-# `arrow-ipc` is the stream reader/writer — default features off, so no lz4 /
-# zstd codecs (the sink writes uncompressed batches; readers of compressed
-# streams written elsewhere are out of scope). `serde_arrow` converts serde
+# `arrow-ipc` is the stream reader/writer — default features off, so no codecs:
+# the `arrow-zstd` feature turns its zstd one on (a C library, hence opt-in),
+# and lz4 is not offered. `serde_arrow` converts serde
 # records to and from Arrow batches, so a record type is the same plain
 # `Serialize`/`Deserialize` struct the csv adapter takes; its `arrow-60`
 # feature must track the arrow-rs major above. Floors are what the lock
@@ -437,6 +437,10 @@ arrow = [
     "async",
     "dep:async-stream",
 ]
+# Zstandard-compressed Arrow IPC: `ArrowCompression::Zstd` on the sink, and the
+# decoder for reading such files back. Its own feature because zstd is a C
+# library, which plain `arrow` does not need.
+arrow-zstd = ["arrow", "arrow-ipc/zstd"]
 # Apache Parquet replay source + file sink over the `arrow` columnar core.
 # `parquet` with default features off: the Arrow reader/writer plus two codecs
 # (snappy, the format's de-facto default, and zstd) rather than the full roster.

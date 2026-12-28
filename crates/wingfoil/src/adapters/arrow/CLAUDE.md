@@ -29,11 +29,13 @@ adapters/
 
 ```toml
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:serde_arrow", "async", "dep:async-stream"]
+arrow-zstd = ["arrow", "arrow-ipc/zstd"]
 ```
 
 `async` buys the lazy, bounded replay (as for `csv`); the sink is synchronous.
-`arrow-ipc` is built without its lz4/zstd codecs, so compressed streams written
-elsewhere fail to decode.
+`arrow-zstd` is separate because zstd is a C library. Without it
+`ArrowCompression::Zstd` does not exist and a compressed file fails to decode;
+lz4 is not offered (add `arrow-ipc/lz4` and a variant when someone needs it).
 
 ## Entry points
 
@@ -45,7 +47,8 @@ elsewhere fail to decode.
 | `ArrowSinkOps::arrow_write_with_options(path, ArrowWriteOptions)` | sink trait (required) | |
 | `ArrowSinkOps::arrow_write_partitioned(root, TimePartition)` | sink trait (provided) | |
 | `ArrowSinkOps::arrow_write_partitioned_with_options(root, TimePartition, ArrowWriteOptions)` | sink trait (required) | |
-| `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` true, `time_column` `Some("time")`, `file_name` `data.arrows` |
+| `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` true, `time_column` `Some("time")`, `file_name` `data.arrows`, `compression` `Uncompressed` |
+| `ArrowCompression` | enum | `Uncompressed`, and `Zstd` under `arrow-zstd` |
 | `TimePartition` | enum | `Year` / `Month` / `Day` / `Hour`, UTC, defined in `columnar.rs` and re-exported |
 
 Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
@@ -62,7 +65,14 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   it, once per full `batch_size`, per partition switch, and at teardown.
 - **A file without the end-of-stream marker still reads** (arrow-ipc treats
   EOF at a message boundary as end of stream), which is what makes a crash
-  lose only the pending rows and a mid-run read possible.
+  lose only the pending rows and a mid-run read possible. EOF *inside* a
+  message is an error to arrow-ipc; `IpcBatches` ends the stream there instead,
+  with a warning, using `EofProbe` to tell a short file from a corrupt one. A
+  batch over the 8 KiB write buffer takes several `write`s, so a kill does leave
+  such files. Pinned at every byte offset by
+  `a_file_cut_at_any_byte_reads_back_to_its_last_whole_batch`.
+- **Compressing one-row batches saves little or nothing.** Numbers in the module
+  docs; pinned by `zstd_round_trips_and_shrinks_batched_text`.
 - **The `time` column is `Timestamp(Nanosecond, None)`** and deserializes into
   `i64`, not `u64`/`NanoTime` (serde_arrow rejects those). A read type that
   wants the capture times names `time: i64`.
@@ -99,11 +109,11 @@ Canonical list: the `# Deviations` block in `arrow/mod.rs` (departures from the
 
 | File | Gate | Needs |
 |---|---|---|
-| `tests/arrow_adapter.rs` | `#![cfg(feature = "arrow")]` | nothing |
+| `tests/arrow_adapter.rs` | `#![cfg(feature = "arrow")]`, `mod compressed` on `arrow-zstd` | nothing |
 | inline `mod tests` in `arrow/mod.rs` / `arrow/columnar.rs` | feature | nothing |
 
 ```bash
-cargo test -p wingfoil --features arrow --test arrow_adapter
+cargo test -p wingfoil --features arrow-zstd --test arrow_adapter
 cargo test -p wingfoil --features arrow --lib adapters::arrow
 ```
 
@@ -125,5 +135,5 @@ Not bound yet — follow-up (`/bind-adapter arrow`).
 cargo fmt --all
 cargo lint
 cargo lint-all
-cargo test -p wingfoil --features arrow
+cargo test -p wingfoil --features arrow-zstd
 ```

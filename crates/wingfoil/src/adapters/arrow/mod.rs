@@ -87,9 +87,7 @@
 //! capture at the graph times that wrote it, name the column in `T` as an
 //! `i64` (nanoseconds since the epoch — the `Timestamp` column does not
 //! deserialize into `u64` or [`NanoTime`]) and stamp with
-//! `|r| NanoTime::new(r.time as u64)`. Compressed IPC
-//! streams (lz4 / zstd buffers) are not supported: the codecs are not compiled
-//! in, and such a batch fails to decode.
+//! `|r| NanoTime::new(r.time as u64)`.
 //!
 //! # Hive partitioning
 //!
@@ -139,26 +137,53 @@
 //! end of the tick when [`flush_every_tick`](ArrowWriteOptions::flush_every_tick),
 //! the pending rows become one record batch, appended and flushed to the OS
 //! (not `fsync`ed — a power cut is the OS's to survive). Teardown writes what
-//! is still pending plus the end-of-stream marker. A file cut off without that
-//! marker (a crash) still reads back to its last complete batch.
+//! is still pending plus the end-of-stream marker. A file cut off anywhere after
+//! its schema message (a crash, a copy taken mid-write) still reads back to its
+//! last complete batch; the reader logs a warning if it drops a partial one.
 //!
 //! The sink is run-mode agnostic: the `time` column is the replayed engine time
 //! in a backtest and the live engine time in real time. Set
 //! [`ArrowWriteOptions::time_column`] to `None` to write `T`'s columns only.
 //! Every I/O or serialization error aborts the run with `arrow_write` and path
 //! context.
+//!
+//! # Compression
+//!
+//! Off by default. With the `arrow-zstd` cargo feature,
+//! [`ArrowWriteOptions::compression`] takes `ArrowCompression::Zstd` and every
+//! column buffer is compressed on its own. A reader needs no option — each batch
+//! names its codec — but it does need the same feature: without it a compressed
+//! batch fails to decode. lz4 streams are not supported.
+//!
+//! **The gain comes from the batch, not the codec.** A one-row batch carries
+//! the best part of a kilobyte of uncompressed framing and shares no history
+//! with the batch before it, so what
+//! [`flush_every_tick`](ArrowWriteOptions::flush_every_tick) writes for a
+//! one-row tick shrinks little, or grows. Measured on 200,000 one-row ticks of
+//! ~130-byte JSON-like text, optimized build:
+//!
+//! | Batch | Uncompressed | zstd |
+//! |---|---|---|
+//! | one per tick | 1088 bytes/row, 5.3 µs | 1147 bytes/row, 14.1 µs |
+//! | 64 rows | 176 bytes/row, 0.9 µs | 38 bytes/row, 1.3 µs |
+//! | 1024 rows | 166 bytes/row, 0.7 µs | 22 bytes/row, 0.9 µs |
+//!
+//! So pair it with `flush_every_tick: false` and a
+//! [`batch_size`](ArrowWriteOptions::batch_size) of as many rows as a crash may
+//! cost; or capture per tick, uncompressed, and compact afterwards, which is a
+//! graph: `arrow_read(capture)` into a compressed, batched sink.
 
 pub(crate) mod columnar;
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
-use std::path::Path;
+use std::io::{BufReader, BufWriter, Read};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::StreamWriter;
-use arrow_schema::SchemaRef;
+use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow_schema::{ArrowError, SchemaRef};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wingfoil::NanoTime;
@@ -194,6 +219,35 @@ impl Default for ArrowReadOptions {
     }
 }
 
+/// The codec applied to every column buffer of the batches the sink writes. See
+/// the [module docs](self#compression) for what it does and does not save.
+///
+/// Only the codecs compiled into this build are offered; the enum is
+/// `#[non_exhaustive]` so more can be added without a breaking change.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArrowCompression {
+    /// No compression. The default.
+    #[default]
+    Uncompressed,
+    /// Zstandard at its default level. Needs the `arrow-zstd` feature.
+    #[cfg(feature = "arrow-zstd")]
+    Zstd,
+}
+
+impl ArrowCompression {
+    fn ipc_options(self) -> Result<IpcWriteOptions> {
+        let codec = match self {
+            Self::Uncompressed => None,
+            #[cfg(feature = "arrow-zstd")]
+            Self::Zstd => Some(arrow_ipc::CompressionType::ZSTD),
+        };
+        IpcWriteOptions::default()
+            .try_with_compression(codec)
+            .context("arrow_write: setting the IPC compression codec")
+    }
+}
+
 /// Knobs for [`ArrowSinkOps::arrow_write_with_options`] and
 /// [`ArrowSinkOps::arrow_write_partitioned_with_options`]; the plain methods use
 /// the default, which is pinned by a unit test.
@@ -217,6 +271,8 @@ pub struct ArrowWriteOptions {
     /// directory. Default `data.arrows`. Keep the `.arrows` extension if the
     /// tree is to be read back with [`arrow_read`].
     pub file_name: String,
+    /// The codec for every batch. Default [`ArrowCompression::Uncompressed`].
+    pub compression: ArrowCompression,
 }
 
 impl Default for ArrowWriteOptions {
@@ -226,6 +282,7 @@ impl Default for ArrowWriteOptions {
             flush_every_tick: true,
             time_column: Some("time".to_owned()),
             file_name: format!("data.{EXTENSION}"),
+            compression: ArrowCompression::default(),
         }
     }
 }
@@ -296,12 +353,70 @@ where
 }
 
 /// Open one file and read its schema message. Reads no record batch.
-fn open_stream(path: &Path) -> Result<StreamReader<BufReader<File>>> {
+fn open_stream(path: &Path) -> Result<IpcBatches> {
     let display = path.display();
     let file = File::open(path).with_context(|| format!("arrow_read: failed to open {display}"))?;
-    StreamReader::try_new_buffered(file, None).with_context(|| {
+    let reader = StreamReader::try_new_buffered(EofProbe::new(file), None).with_context(|| {
         format!("arrow_read: failed to read the Arrow IPC stream header of {display}")
+    })?;
+    Ok(IpcBatches {
+        path: path.to_path_buf(),
+        reader,
     })
+}
+
+/// A file that remembers whether a read ran into its end — which is what tells a
+/// batch cut short by a crash from one that is corrupt.
+struct EofProbe {
+    file: File,
+    hit_eof: bool,
+}
+
+impl EofProbe {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            hit_eof: false,
+        }
+    }
+}
+
+impl Read for EofProbe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hit_eof |= n == 0 && !buf.is_empty();
+        Ok(n)
+    }
+}
+
+/// The batches of one `.arrows` file, ending at the last **complete** one.
+///
+/// `arrow-ipc` takes end-of-file between two messages as end of stream, but
+/// end-of-file inside one is an error. A writer killed part-way through a batch
+/// leaves exactly that, and it is no reason to refuse the rows before it, so
+/// here it ends the stream too, with a warning. An error in a batch whose bytes
+/// are all present is still an error.
+struct IpcBatches {
+    path: PathBuf,
+    reader: StreamReader<BufReader<EofProbe>>,
+}
+
+impl Iterator for IpcBatches {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.reader.next()? {
+            Err(e) if self.reader.get_ref().get_ref().hit_eof => {
+                log::warn!(
+                    "arrow_read: {} ends part-way through a record batch, which is dropped \
+                     (its writer was killed, or is still writing): {e}",
+                    self.path.display()
+                );
+                None
+            }
+            batch => Some(batch),
+        }
+    }
 }
 
 /// An Arrow IPC stream file sink — the outbound counterpart of [`arrow_read`].
@@ -390,12 +505,13 @@ where
         path: impl AsRef<Path>,
         options: ArrowWriteOptions,
     ) -> Result<Stream<()>> {
+        let ipc = options.compression.ipc_options()?;
         columnar::wire_batch_sink::<T, IpcFile>(
             self,
             "arrow_write",
             SinkTarget::File(path.as_ref().to_path_buf()),
             sink_config(options),
-            (),
+            ipc,
         )
     }
 
@@ -405,6 +521,7 @@ where
         partition: TimePartition,
         options: ArrowWriteOptions,
     ) -> Result<Stream<()>> {
+        let ipc = options.compression.ipc_options()?;
         let file_name = options.file_name.clone();
         columnar::wire_batch_sink::<T, IpcFile>(
             self,
@@ -415,7 +532,7 @@ where
                 file_name,
             },
             sink_config(options),
-            (),
+            ipc,
         )
     }
 }
@@ -452,8 +569,8 @@ where
 }
 
 /// The columnar core's format-independent half of [`ArrowWriteOptions`]
-/// (`file_name` travels in the partitioned [`SinkTarget`]). The IPC writer
-/// itself takes no options.
+/// (`file_name` travels in the partitioned [`SinkTarget`], `compression` in the
+/// writer's [`IpcWriteOptions`]).
 fn sink_config(options: ArrowWriteOptions) -> SinkConfig {
     SinkConfig {
         batch_size: options.batch_size,
@@ -470,11 +587,11 @@ struct IpcFile {
 }
 
 impl BatchFileWriter for IpcFile {
-    type Options = ();
+    type Options = IpcWriteOptions;
 
-    fn create(path: &Path, schema: &SchemaRef, _options: &()) -> Result<Self> {
-        let file = File::create(path)?;
-        let mut writer = StreamWriter::try_new_buffered(file, schema)?;
+    fn create(path: &Path, schema: &SchemaRef, options: &IpcWriteOptions) -> Result<Self> {
+        let file = BufWriter::new(File::create(path)?);
+        let mut writer = StreamWriter::try_new_with_options(file, schema, options.clone())?;
         // The schema message on disk now: a sink that never sees a row still
         // leaves a valid, empty stream behind.
         writer.flush()?;
@@ -511,5 +628,6 @@ mod tests {
         assert!(d.flush_every_tick);
         assert_eq!(d.time_column.as_deref(), Some("time"));
         assert_eq!(d.file_name, "data.arrows");
+        assert_eq!(d.compression, ArrowCompression::Uncompressed);
     }
 }
