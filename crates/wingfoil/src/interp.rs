@@ -2650,10 +2650,9 @@ impl Builder {
 /// is non-zero.
 ///
 /// Popping the lowest set bit *is* the dispatch order, so there is nothing to
-/// sort, and setting a bit twice is a no-op, so a recombining node needs no
-/// separate already-queued guard. A push or a pop touches one word at each
-/// level. The summary is what keeps the scan off the graph size: a step over
-/// one zero summary word skips 4096 quiet nodes.
+/// sort, and a node several upstreams mark is held once. A push or a pop touches
+/// one word at each level. The summary is what keeps the scan off the graph
+/// size: a step over one zero summary word skips 4096 quiet nodes.
 ///
 /// Not a binary heap: that costs an `O(log active)` push and pop per *node*, on
 /// every shape including the dense ones.
@@ -2679,11 +2678,15 @@ impl DirtySet {
         }
     }
 
+    /// Mark `rank`. A bit already set is left alone rather than stored again: a
+    /// wide fan-in marks its merge once per input, and the stores showed there.
     #[inline]
     fn insert(&mut self, rank: usize) {
-        let w = rank >> 6;
-        self.words[w] |= 1u64 << (rank & 63);
-        self.summary[w >> 6] |= 1u64 << (w & 63);
+        let (w, bit) = (rank >> 6, 1u64 << (rank & 63));
+        if self.words[w] & bit == 0 {
+            self.words[w] |= bit;
+            self.summary[w >> 6] |= 1u64 << (w & 63);
+        }
     }
 
     /// Remove and return the lowest rank held. `next` is the caller's cursor,
