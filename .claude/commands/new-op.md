@@ -823,6 +823,9 @@ whose hook *prints*. So for an op with an end-of-run hook, add a case to
   node order, with cleanup running even after a `start`/`cycle` abort (first
   error wins). `finally` is the ready-made teardown probe; a `stop` probe has to
   be a purpose-built op.
+- leaves the order of `cycle` side effects between *unrelated* nodes alone: that
+  is wiring order on every tier, the engine's property and not the op's, pinned
+  by `tests/tier_dispatch_order.rs`.
 - **Sanity-check the guard by breaking the thing it guards.** Delete the
   emission (the `#(#stops)*` / `#(#teardowns)*` splice in `expand_compiled` /
   `expand_nested`), confirm your test — and ideally *only* your test — fails,

@@ -52,7 +52,7 @@
 //! than wingfoil-interpreted (~53x vs legacy), the island ~8x. (An earlier `fanout` gap where
 //! wingfoil-interpreted trailed legacy ~40% was the sparse dispatch's per-node
 //! `BinaryHeap` push/pop; replacing it with legacy's layer-bucketed drain closed
-//! it. A later capture had `nested` behind *interpreted* on all eight workloads,
+//! it, and the rank bitmask that replaced that in turn is faster again. A later capture had `nested` behind *interpreted* on all eight workloads,
 //! which was `Ctx::nested` snapping a fresh `NanoTime::now()` per inner node per
 //! activation — ~24 ns a node. This bench is the scaffold that keeps the
 //! relationship honest, and it caught both.)
@@ -89,9 +89,11 @@
 //! testing every bucket — `O(active + deepest active layer)` per cycle. Legacy
 //! never showed it, its `merge(vec)` being one N-ary node (depth 1).
 //!
-//! The drain now scans an occupied-layer bitmask instead (64 layers per word
+//! The drain then scanned an occupied-layer bitmask instead (64 layers per word
 //! test), which took the slope between these two groups from +63% to +8%:
-//! ~2.94ms and ~3.18ms.
+//! ~2.94ms and ~3.18ms. It has since stopped going by layer at all: a cycle
+//! drains in wiring order from a two-level bitmask over node ranks, so depth
+//! costs nothing and these two groups differ only by their idle branches.
 //!
 //! **The `fan_in_*` groups exist because chasing that depth term turned up its
 //! root cause, and it was a parity gap rather than a tuning opportunity**: next

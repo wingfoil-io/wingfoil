@@ -72,6 +72,10 @@ fn main() -> anyhow::Result<()> {
         .fold(0usize, |acc, n| *acc += n)
         .logged("acceptor-msg-count", Info);
 
+    // Log acceptor status events. Wired ahead of the initiator's below, so when
+    // both land in one cycle the side that accepted the logon prints first.
+    let _acc_status = acc_status.logged("acceptor-status", Info);
+
     // Initiator status filtered to LoggedIn transitions only.
     let _init_logged_in = init_status
         .map_filter(|burst: &_| {
@@ -80,8 +84,7 @@ fn main() -> anyhow::Result<()> {
         })
         .logged("initiator-logon", Info);
 
-    // Log acceptor status events, and keep the initiator data stream live.
-    let _acc_status = acc_status.logged("acceptor-status", Info);
+    // Keep the initiator data stream live.
     let _init_data = init_data.map(|burst: &_| burst.len());
 
     g.build()

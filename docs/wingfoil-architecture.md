@@ -143,6 +143,34 @@ the interpreted engine has only the op's `type_name` (`node 5 (Map) cycle`).
 The labels are `&'static str`s baked in at expansion time, so they cost nothing
 until something fails.
 
+### Wiring order is the dispatch order
+
+**What is wired first runs first, on every tier.** The nodes that fire in a
+cycle run in the order they were wired. A stream has to exist before anything
+can read it, so that order already puts every node after everything it reads,
+and it also settles the order of nodes with *no* path between them: of two
+sinks, the one wired first runs first, however deep each sits. The tiers
+therefore agree on side effects as well as values, and a `nested()` island runs
+its interior exactly where the same wiring laid flat would. To change the order
+of two side effects, change the order you wire them in.
+
+**Nodes added at runtime** (`dynamic-graph`, interpreted only) follow the same
+rule until a splice contradicts it:
+
+- An appended node runs after everything already in the graph.
+- Splicing it upstream of an existing node moves it to **just before that
+  node**, along with anything it reads that ran later than that node. Several
+  nodes spliced onto one caller run in the order they were spliced.
+- Everything else keeps its relative order.
+- A splice that would close a cycle is refused, and the run ends with an error.
+
+The move shifts every node that runs after the caller, so a splice costs
+`O(nodes after the caller)`: measured at about 0.5 ns each, 5.5 µs for 10,000.
+It is paid once, at the cycle boundary; the cycles themselves cost the same
+afterwards.
+
+`tests/tier_dispatch_order.rs` and `tests/dynamic_graph.rs` pin all of this.
+
 ### Wiring is open, `Stream` is closed
 
 Combinators are **extension traits** (`SourceOps`, `StreamOps`,

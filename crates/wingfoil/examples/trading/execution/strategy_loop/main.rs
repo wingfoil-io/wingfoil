@@ -158,6 +158,56 @@ fn assess(switch: &mut Switch<Risk>, now: NanoTime, reading: &DeskReading) -> Br
 
 // --- Printing --------------------------------------------------------------
 
+/// The desk, whenever where it stands changes, and any mismatch it re-based.
+fn print_desk(desk: &Stream<DeskReading>) {
+    desk.map(|r| (r.net, r.entry, r.heard, r.disagreeing, r.mismatches.len()))
+        .distinct()
+        .join_passive(desk, |_, r| r.clone())
+        .with_time()
+        .for_each(|(t, r)| {
+            for m in &r.mismatches {
+                println!(
+                    "{} desk mismatch: ours {}, venue {} since {} → re-based",
+                    (*t - START).pretty_exact(),
+                    m.ours,
+                    m.venue,
+                    (m.since - START).pretty_exact()
+                );
+            }
+            let standing = match (r.heard, r.disagreeing) {
+                (false, _) => "venue silent".to_string(),
+                (true, 0) => "agrees with the venue".to_string(),
+                (true, n) => format!("{n} position disagrees, inside the grace"),
+            };
+            println!(
+                "{} desk net {} entry {} mark {} pnl {} — {standing}",
+                (*t - START).pretty_exact(),
+                r.net,
+                r.entry.map_or("-".to_string(), |p| p.to_string()),
+                r.mark.map_or("-".to_string(), |p| p.to_string()),
+                r.pnl.map_or("-".to_string(), |p| p.net().to_string()),
+            );
+            Ok(())
+        });
+}
+
+/// The switch, whenever it changes.
+fn print_switch(assessed: &Stream<Assessed<Risk>>) {
+    assessed
+        .map(|a: &Assessed<Risk>| (a.stance, a.standing, a.latched))
+        .distinct()
+        .with_time()
+        .for_each(|(t, (stance, standing, latched))| {
+            println!(
+                "{} switch {stance:?}: standing {standing:?}, latched {latched:?}",
+                (*t - START).pretty_exact()
+            );
+            Ok(())
+        });
+}
+
+// --- Inputs ----------------------------------------------------------------
+
 /// Everything this graph is fed from outside it, replayed from rows here.
 /// Live, each field comes from its real source instead — the touches off a
 /// market-data feed, the holdings off the venue's session, the clear from
@@ -229,6 +279,10 @@ fn main() -> Result<()> {
     let venue = SimVenue::new(VENUE, Epoch::ZERO, &inputs.touches).with_latency(LATENCY);
     let oms = g.oms(CONFIG, Epoch::ZERO).venue(&Capped::new(&venue, Clip));
     let session = oms.session();
+    // A cycle runs in wiring order, so each printer is wired where its line
+    // belongs in an instant: a fill heard, the desk it moved, the switch that
+    // assessed the desk, and last the requests all of that led to.
+    session.reports.print_items("heard");
 
     // Fills fold into the reconciliation node — the book and the reconciler
     // together, because the reconciler's fold is the book — whose reading
@@ -253,10 +307,12 @@ fn main() -> Result<()> {
         .marks(&marks)
         .reading(read_desk)
         .build();
+    print_desk(&desk);
     // The day starts at the run's own midnight: engine time zero.
     let assessed: Stream<Assessed<Risk>> = desk
         .map(|reading: &DeskReading| std::iter::once(reading.clone()).collect::<Burst<_>>())
         .kill_switch(&inputs.clear, Duration::ZERO, None, assess);
+    print_switch(&assessed);
     // The stance, not a bool: `Stance::default()` is `Halted`, so nothing
     // reads as open before the switch has assessed anything.
     let stance = assessed.stance();
@@ -279,48 +335,6 @@ fn main() -> Result<()> {
     let (requests, _pacing) = oms.cancel_all(&cancel_all).desired(&desired).build();
 
     requests.print_items("sent");
-    session.reports.print_items("heard");
-    let _desk = desk
-        .map(|r| (r.net, r.entry, r.heard, r.disagreeing, r.mismatches.len()))
-        .distinct()
-        .join_passive(&desk, |_, r| r.clone())
-        .with_time()
-        .for_each(|(t, r)| {
-            for m in &r.mismatches {
-                println!(
-                    "{} desk mismatch: ours {}, venue {} since {} → re-based",
-                    (*t - START).pretty_exact(),
-                    m.ours,
-                    m.venue,
-                    (m.since - START).pretty_exact()
-                );
-            }
-            let standing = match (r.heard, r.disagreeing) {
-                (false, _) => "venue silent".to_string(),
-                (true, 0) => "agrees with the venue".to_string(),
-                (true, n) => format!("{n} position disagrees, inside the grace"),
-            };
-            println!(
-                "{} desk net {} entry {} mark {} pnl {} — {standing}",
-                (*t - START).pretty_exact(),
-                r.net,
-                r.entry.map_or("-".to_string(), |p| p.to_string()),
-                r.mark.map_or("-".to_string(), |p| p.to_string()),
-                r.pnl.map_or("-".to_string(), |p| p.net().to_string()),
-            );
-            Ok(())
-        });
-    let _switch = assessed
-        .map(|a: &Assessed<Risk>| (a.stance, a.standing, a.latched))
-        .distinct()
-        .with_time()
-        .for_each(|(t, (stance, standing, latched))| {
-            println!(
-                "{} switch {stance:?}: standing {standing:?}, latched {latched:?}",
-                (*t - START).pretty_exact()
-            );
-            Ok(())
-        });
 
     let mut runner = g.build();
     runner.run(
