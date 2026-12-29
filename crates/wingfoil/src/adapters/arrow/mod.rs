@@ -46,7 +46,8 @@
 //!   [`ArrowReadOptions`]): deterministic historical replay of an `.arrows`
 //!   file or a directory tree of them, emitting `Stream<Burst<T>>`.
 //!   [`arrow_read_capture`] replays a segmented capture with its recorder's
-//!   starts and stops in the stream.
+//!   starts and stops in the stream, and [`arrow_read_capture_window`] part of
+//!   one.
 //! - **Sink** — the [`ArrowSinkOps`] extension trait on `Stream<Burst<T>>` (and,
 //!   for convenience, `Stream<T>` — each value auto-wrapped into a one-element
 //!   burst), enabled with `use wingfoil::adapters::arrow::ArrowSinkOps;`.
@@ -192,7 +193,7 @@
 //! both there, and a replay delivers both.) Keep one capture to a directory,
 //! because a directory reads back as one stream.
 //!
-//! Three things to know before turning it on:
+//! Four things to know before turning it on:
 //!
 //! - **Start in an empty directory.** A file written without `segments` beside
 //!   the numbered ones records nothing about when it ran, and
@@ -205,6 +206,16 @@
 //! - **One capture has one time column.** Change
 //!   [`time_column`](ArrowWriteOptions::time_column) between runs and
 //!   [`arrow_read_capture`] refuses the capture at wiring.
+//! - **A clock that has gone back stops the next run from starting.** In real
+//!   time a run looks at the last segment where it is about to write, and fails
+//!   at start, with nothing created, if that one was closed later than now, or
+//!   holds a row from later than now. Recording on would overlap the two. A
+//!   process reads the system clock once and counts from there, so a long run's
+//!   clock drifts from the one its successor starts with, and a prompt restart
+//!   can be refused for a few milliseconds of that; starting again a moment later
+//!   goes through. Only that one segment is looked at. If it was not closed its
+//!   time column is read to find the last row, which on a large unpartitioned
+//!   file takes a while.
 //!
 //! # Was the feed quiet, or was nobody recording?
 //!
@@ -226,24 +237,35 @@
 //!   `Stopped { clean }`. They are in-band, like the status items of
 //!   [`ws_items`](crate::adapters::ws), so a graph sees them in order with the
 //!   rows, and can treat a stop exactly as it would treat losing its feed.
+//! - [`arrow_read_capture_window`] replays the part of it in a range of engine
+//!   times. Its first item is at the start of the window and says whether a
+//!   recorder was running there, so a window that opens on silence says which
+//!   kind. Files outside the window are not read, so damage in them does not stop
+//!   it. The range is on the captured clock, which only a capture's files record;
+//!   [`arrow_read`] stamps rows by a function of the record and has no such
+//!   option, because it would have to read every file to apply one.
 //!
 //! What is *not* knowable is how long a killed recorder outlived its last row,
 //! so a gap after a kill is reported from that row and may be shorter than it
 //! looks. On a feed that can be silent for long, merge a slow `ticker` into the
 //! captured stream as a row of its own: every tick then bounds it.
 //!
-//! Three more limits, all from reading the clock the rows are on:
+//! Two more limits, both from reading the clock the rows are on:
 //!
-//! - **A clock that steps back across a restart hides the gap.** The second
-//!   run's segment then starts before the first one's last row, which is what
-//!   two overlapping recorders look like, and the two read as one stretch.
-//! - **A capture listed while its recorder is rolling to the next partition can
-//!   look cleanly stopped.** The old file is closed a moment before the new one
+//! - **A clock that steps back across a restart can still hide the gap**, where
+//!   the check above does not see it: the last run wrote to another partition,
+//!   or was killed and its last row is only a moment ahead. The second run's
+//!   segment then starts before the first one's last row, which is what two
+//!   overlapping recorders look like, and the two read as one stretch.
+//! - **A capture listed while its recorder is rolling to the next partition looks
+//!   stopped**, `clean: false`. The old file is closed a moment before the new one
 //!   exists. Replaying a live capture is a snapshot; list it again to be sure.
-//! - **[`arrow_read_capture`] replays from the capture's start.** Its first
-//!   item is `Started` at the first segment's start, so run it with
-//!   `RunMode::HistoricalFrom(t)` at or before that; a later `t` is an error
-//!   rather than a replay of part of the capture.
+//!
+//! [`arrow_read_capture`] replays from the capture's start: its first item is
+//! `Started` at the first segment's start, so run it with
+//! `RunMode::HistoricalFrom(t)` at or before that. A later `t` is an error, not a
+//! replay of part of the capture. That is what a window is for, and the same
+//! holds of it: `t` at or before where it opens.
 //!
 //! ## After a hard kill
 //!
@@ -315,6 +337,27 @@
 //! replaying a 90 MB capture of 620,000 rows in default batches took 0.63 s with
 //! it or without, and writing one 0.58 s rather than 0.56 (optimized build).
 //! With a batch per tick it is felt: about 3 µs more to write each.
+//! ## After a file is damaged or lost
+//!
+//! | What happened | What a replay does |
+//! |---|---|
+//! | a file with no marker is cut short, the last one included | reads to the cut, then `Stopped { clean: false }`; [`arrow_read`] only logs it |
+//! | a file that was closed is shorter, or longer, than it was | an error from every reader. Delete the marker to have what is left read as a recording cut off |
+//! | a file is gone from among others in its directory | `Stopped { clean: false }` for the gap: the numbers run from 1 with none left out, so one missing is known |
+//! | the file a recorder rolled on to is gone, or that whole partition | the same: a file's marker says if its recorder went on to another at that time |
+//!
+//! [`arrow_segments`] has the last two as
+//! [`missing_before`](ArrowSegment::missing_before) and
+//! [`rolled`](ArrowSegment::rolled). A missing file is reported and not refused,
+//! because the rest of the capture is good and removing a damaged file is how one
+//! gets at it. [`arrow_read`] gives rows alone and says nothing of a missing file.
+//!
+//! What the files cannot show is anything missing from the *start* of a capture,
+//! or a run missing whole: its first file is numbered from 1 in a partition of its
+//! own, and nothing before it mentions it. The end is known only so far: a last
+//! file that rolled on says something followed it, and the highest-numbered file
+//! of a directory leaves no hole. If that matters, keep a list of the files
+//! elsewhere.
 //!
 //! # Compression
 //!
@@ -371,7 +414,9 @@ use crate::async_source::panic_message;
 use crate::fluent::{GraphBuilder, Stream, StreamOps};
 use crate::{Burst, burst};
 
-pub use capture::{ArrowSegment, CaptureItem, arrow_read_capture, arrow_segments};
+pub use capture::{
+    ArrowSegment, CaptureItem, arrow_read_capture, arrow_read_capture_window, arrow_segments,
+};
 pub use columnar::TimePartition;
 use columnar::{BatchFileWriter, SinkConfig, SinkTarget};
 use message::{Content, Digest, Message, Messages, Stop};
@@ -570,7 +615,7 @@ where
         "arrow_read",
         files,
         move |path: &Path| {
-            let marker = capture::read_marker(path);
+            let marker = capture::read_marker(path)?;
             open_stream(path, skip_headerless, marker.as_ref(), None, options.verify)
         },
         get_time,

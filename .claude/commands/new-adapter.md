@@ -786,7 +786,9 @@ because none can be added to a file afterwards.
 
 1. *What does a restart do to the file that is there?* `File::create` destroys
    it. Never reopen: `create_new` a numbered name, which also makes two processes
-   on one path safe with no lock file to recover after a kill.
+   on one path safe with no lock file to recover after a kill. And look at the
+   last one's end first: a clock that has gone back since makes one recorder read
+   as two, and at start is the last time anyone can do something about it.
 2. *What does a kill part-way through a write leave, and can the reader read it?*
    Do not trust a format's "crash-tolerant" label. Arrow IPC accepts end-of-file
    between messages and refuses it inside one, and our docs claimed otherwise
@@ -799,7 +801,10 @@ because none can be added to a file afterwards.
    against the previous behaviour to find what the rule misses.
 3. *Can a reader tell a quiet source from an absent recorder?* Only if the writer
    says when it started and stopped. Record the stop somewhere atomic (temp file
-   and rename), and let its absence mean "cut off".
+   and rename), and let its absence mean "cut off". Record too whether the
+   writer went on to another file: without that, a file lost later is
+   indistinguishable from a stop. A record that disagrees with its file is damage
+   and an error, not another way of being cut off.
 4. *Does it survive a real SIGKILL?* Test it with one: re-run the test binary on
    an `#[ignore]`d test as the child process
    (`a_killed_recorder_loses_nothing`), which needs no helper binary and works

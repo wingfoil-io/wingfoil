@@ -552,8 +552,9 @@ where
             },
         );
         if config.segments {
-            b.compose_spawn_at_start(run.index(), move |_run_mode, _run_for, start| {
-                at_start.borrow_mut().begin_run(start, single.clone())?;
+            b.compose_spawn_at_start(run.index(), move |run_mode, _run_for, start| {
+                let mut sink = at_start.borrow_mut();
+                sink.begin_run(run_mode, start, single.clone())?;
                 Ok(StopHandle::new(()))
             });
         }
@@ -632,7 +633,31 @@ where
 
     /// Segmented sinks: open this run's first file — `single`, or the partition
     /// the run starts in.
-    fn begin_run(&mut self, start: NanoTime, single: Option<PathBuf>) -> Result<()> {
+    ///
+    /// In real time, not before looking at the file the last run left there: a
+    /// clock that has gone back since would have this run overlap it. A backtest
+    /// starts where it is told to, and is taken at its word.
+    fn begin_run(
+        &mut self,
+        run_mode: RunMode,
+        start: NanoTime,
+        single: Option<PathBuf>,
+    ) -> Result<()> {
+        if matches!(run_mode, RunMode::RealTime) {
+            let path = match (&single, &self.router) {
+                (Some(path), _) => Some(path.clone()),
+                (None, Some(router)) => {
+                    let key = PartitionKey::of(start, router.partition);
+                    Some(router.root.join(key.relative_dir()).join(&router.file_name))
+                }
+                (None, None) => None,
+            };
+            if let Some(path) = path
+                && let Some(previous) = SegmentNames::of(&path)?.previous()?
+            {
+                capture::check_clock(&previous, start).context(self.adapter)?;
+            }
+        }
         self.begin_segment(start);
         match single {
             Some(path) => self.open_file(path),
@@ -646,7 +671,7 @@ where
         if let Some(router) = &mut self.router {
             router.current = None;
         }
-        self.close_segment(end)
+        self.close_segment(end, false)
     }
 
     /// The file about to be opened covers the time from `start`. Nothing to do
@@ -661,17 +686,19 @@ where
     }
 
     /// Finish the open file and, for a segmented sink that lost nothing, record
-    /// that it covers the time until `end`.
-    fn close_segment(&mut self, end: NanoTime) -> Result<()> {
+    /// that it covers the time until `end`, and whether the recorder `rolled`
+    /// from it to another file then or stopped.
+    fn close_segment(&mut self, end: NanoTime, rolled: bool) -> Result<()> {
         let path = self.open.as_ref().map(|file| file.path.clone());
         self.close_file()?;
         if let (Some(path), Some(segment)) = (path, &self.segment)
             && !segment.failed
         {
             let end = end.max(segment.start);
-            capture::mark_closed(&path, segment.last_row, end, segment.digest).with_context(
-                || format!("{}: failed to mark {} closed", self.adapter, path.display()),
-            )?;
+            capture::mark_closed(&path, segment.last_row, end, segment.digest, rolled)
+                .with_context(|| {
+                    format!("{}: failed to mark {} closed", self.adapter, path.display())
+                })?;
         }
         Ok(())
     }
@@ -792,7 +819,7 @@ where
         }
         let dir = router.root.join(key.relative_dir());
         let path = dir.join(&router.file_name);
-        self.close_segment(time)?;
+        self.close_segment(time, true)?;
         self.begin_segment(time);
         std::fs::create_dir_all(&dir).with_context(|| {
             format!(
@@ -865,6 +892,63 @@ where
     }
 }
 
+/// The names of the segments of one path.
+struct SegmentNames<'a> {
+    dir: &'a Path,
+    prefix: String,
+    suffix: String,
+}
+
+impl<'a> SegmentNames<'a> {
+    fn of(path: &'a Path) -> Result<Self> {
+        let name =
+            |part: Option<&std::ffi::OsStr>| part.and_then(|p| p.to_str()).map(str::to_owned);
+        let stem = name(path.file_stem())
+            .with_context(|| format!("{} does not name a UTF-8 file", path.display()))?;
+        Ok(Self {
+            dir: match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            },
+            prefix: format!("{stem}."),
+            suffix: name(path.extension()).map_or_else(String::new, |e| format!(".{e}")),
+        })
+    }
+
+    fn path(&self, number: u64) -> PathBuf {
+        let (prefix, suffix) = (&self.prefix, &self.suffix);
+        self.dir.join(format!("{prefix}{number:06}{suffix}"))
+    }
+
+    /// The highest number taken; zero if there is none.
+    fn last(&self) -> std::io::Result<u64> {
+        let mut last = 0;
+        for entry in std::fs::read_dir(self.dir)? {
+            let taken = entry?.file_name();
+            let number = taken
+                .to_str()
+                .and_then(|n| n.strip_prefix(&self.prefix))
+                .and_then(|n| n.strip_suffix(&self.suffix))
+                .and_then(|n| n.parse::<u64>().ok());
+            last = last.max(number.unwrap_or(0));
+        }
+        Ok(last)
+    }
+
+    /// The segment created last, if any.
+    fn previous(&self) -> Result<Option<PathBuf>> {
+        match self.last() {
+            Ok(0) => Ok(None),
+            Ok(last) => Ok(Some(self.path(last))),
+            // A partition nothing has been written to.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => {
+                Err(e).with_context(|| format!("failed to read directory {}", self.dir.display()))
+            }
+        }
+    }
+}
+
 /// Create the next segment of `path`: `dir/data.arrows` becomes
 /// `dir/data.000001.arrows`, or one past the highest number already there.
 ///
@@ -872,32 +956,17 @@ where
 /// `create_new`, which the filesystem refuses if the name exists, so any number
 /// of processes can write to one directory without a lock: the loser of a race
 /// for a name takes the next. Zero-padded, so name order is creation order.
+///
+/// So the numbers in a directory run from one with none left out, which is how a
+/// reader knows of a file that has gone.
 fn create_segment(path: &Path) -> Result<(PathBuf, File)> {
-    let name = |part: Option<&std::ffi::OsStr>| part.and_then(|p| p.to_str()).map(str::to_owned);
-    let stem = name(path.file_stem())
-        .with_context(|| format!("{} does not name a UTF-8 file", path.display()))?;
-    let suffix = name(path.extension()).map_or_else(String::new, |e| format!(".{e}"));
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-
-    let prefix = format!("{stem}.");
-    let mut last: u64 = 0;
-    for entry in std::fs::read_dir(dir)? {
-        let taken = entry?.file_name();
-        let number = taken
-            .to_str()
-            .and_then(|n| n.strip_prefix(&prefix))
-            .and_then(|n| n.strip_suffix(&suffix))
-            .and_then(|n| n.parse::<u64>().ok());
-        last = last.max(number.unwrap_or(0));
-    }
+    let names = SegmentNames::of(path)?;
+    let mut last = names.last()?;
     loop {
         last = last
             .checked_add(1)
-            .with_context(|| format!("no segment number is left under {}", dir.display()))?;
-        let path = dir.join(format!("{prefix}{last:06}{suffix}"));
+            .with_context(|| format!("no segment number is left under {}", names.dir.display()))?;
+        let path = names.path(last);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}

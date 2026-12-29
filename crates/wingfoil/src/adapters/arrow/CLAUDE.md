@@ -49,7 +49,8 @@ lz4 is not offered (add `arrow-ipc/lz4` and a variant when someone needs it).
 | `arrow_read(g, path, get_time)` | source | `Result<Stream<Burst<T>>>`; `path` is a file or a directory |
 | `arrow_read_with_options(g, path, get_time, ArrowReadOptions)` | source | `buffer_size`, default `Some(1024)`; `verify`, default `true` |
 | `arrow_read_capture::<T>(g, path, ArrowReadOptions)` | source | `Result<Stream<Burst<CaptureItem<T>>>>`; segmented captures only; rows stamped from the file's time column, so no `get_time` |
-| `arrow_segments(path)` | function | `Result<Vec<ArrowSegment>>`: `path`, `start`, `last_row`, `closed`, `end()` |
+| `arrow_read_capture_window::<T>(g, path, range, ArrowReadOptions)` | source | the same for an `impl RangeBounds<NanoTime>`; first item at the range's start |
+| `arrow_segments(path)` | function | `Result<Vec<ArrowSegment>>`: `path`, `start`, `last_row`, `closed`, `rolled`, `missing_before`, `end()` |
 | `CaptureItem<T>` | enum | `Started` / `Row(T)` / `Stopped { clean }` |
 | `ArrowSinkOps::arrow_write(path)` | sink trait (provided) | on `Stream<Burst<T>>` **and** `Stream<T>` |
 | `ArrowSinkOps::arrow_write_with_options(path, ArrowWriteOptions)` | sink trait (required) | |
@@ -197,9 +198,29 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
 - **A segment's start is in its schema metadata, its end in a sidecar**
   (`_<file>.closed`, temp file + rename). The stream format has nowhere to put
   something learned after the header, and an end-of-stream marker alone says
-  neither when nor, on a torn file, whether. The sidecar records the segment's
-  length, so it cannot vouch for a file that lost its tail. No sidecar always
-  means "cut off", the conservative reading.
+  neither when nor, on a torn file, whether. No sidecar always means "cut off",
+  the conservative reading.
+- **A sidecar whose length does not match its segment is an error**, for
+  `arrow_read` too (`read_marker`). It used to be read as "cut off", which
+  passed off lost rows as a kill: only a kill leaves no sidecar. Pinned by
+  `a_closed_segment_that_lost_its_tail_is_an_error`; the case with no sidecar by
+  `a_last_segment_cut_short_does_not_stop_cleanly`.
+- **A missing file makes the gap before the next one unclean, not the capture
+  unreadable** (`spans`). Two pieces of evidence: the sidecar's `rolled=1`, with
+  no segment starting at exactly its `end`, and a hole in a directory's numbers,
+  which `create_segment` never leaves. A file ending inside its header counts as
+  there. Not an error, because deleting a damaged file is the way past it, and
+  because a roll that failed to create its file, or is being listed as it
+  happens, leaves the same thing. Pinned by
+  `a_gap_left_by_a_missing_file_is_not_a_clean_stop`.
+- **In real time `begin_run` checks the clock against the last segment**
+  (`check_clock`) before creating anything. A closed one is compared with this
+  run's start, an open one with *now*, because it may belong to a recorder
+  running alongside. Not in a backtest, whose start is an argument and not a
+  clock. A previous segment that cannot be read is a warning: a recorder must be
+  able to start. Pinned by `a_restart_on_a_clock_that_has_gone_back_is_refused`,
+  `a_restart_goes_ahead_of_what_the_last_run_left` and
+  `a_recorder_running_alongside_does_not_convict_the_clock`.
 - **A gap is known only as well as the last row before it.** Killed recorders do
   not say when. Do not present `last_row` of an unclosed segment as the time of
   the crash.
@@ -210,6 +231,18 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
 - **`arrow_read_capture` opens files lazily by start time** and `Merge` drops a
   drained one, so open files are bounded by overlapping recorders, not by
   restarts. `arrow_read` on a directory still opens a whole partition at once.
+- **A window's first item is a state, at `from`** (`clip` in `capture.rs`):
+  `Started` if a recorder was running, `Stopped` if not, so silence at the start
+  of a window can be read. After it the items are the full replay's, which
+  `a_window_is_the_same_span_of_a_full_replay` checks over every pair of
+  boundary times. `arrow_read_capture` is the window `..`, one code path.
+- **A window lists every segment but reads only those with rows in it.** A
+  damaged file is excused only on evidence that it is outside: its marker's end,
+  its header's start, or the order files are created in (`Window::excludes`).
+  With no such evidence it is an error, because the rows it lost might have been
+  in the window. Pinned by `a_window_is_not_blocked_by_damage_outside_it`.
+- **A run started later than the first item is still an error** (the channel
+  receiver's), windowed or not. Pinned by `a_window_and_the_run_have_to_agree`.
 - **A file cut inside its header is skipped in a directory read**, an error when
   named directly (`open_stream`'s `skip_headerless`).
 - **A decode error can pre-empt the last good group.** The historical receiver
