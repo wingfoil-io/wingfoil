@@ -1424,8 +1424,39 @@ fn a_second_run_of_an_unsegmented_sink_is_an_error_not_lost_rows() {
         .unwrap();
     let again = runner.run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(3));
     let message = format!("{:#}", again.unwrap_err());
-    assert!(message.contains("no open file"), "{message}");
+    assert!(message.contains("3 rows not written"), "{message}");
+    // Reported once: the lost rows do not ride into the next run's count.
+    let third = runner.run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(2));
+    let message = format!("{:#}", third.unwrap_err());
+    assert!(message.contains("2 rows not written"), "{message}");
     assert_eq!(batch_rows(&path), [3]);
+}
+
+/// An interval that never comes up schedules no wake-up, so a real-time run
+/// with nothing else to do ends, and teardown writes the rows.
+#[test]
+fn a_flush_interval_of_never_does_not_hold_a_realtime_run_open() {
+    let path = tmp("never_realtime.arrows");
+    let options = ArrowWriteOptions {
+        flush_interval: Some(Duration::MAX),
+        ..Default::default()
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    let run_path = path.clone();
+    std::thread::spawn(move || {
+        let g = GraphBuilder::new();
+        let _sink = g
+            .constant(q(1, 1.0, 1))
+            .arrow_write_with_options(&run_path, options)
+            .unwrap();
+        let ran = g.build().run(RunMode::RealTime, RunFor::Forever);
+        done.send(ran.map_err(|e| format!("{e:#}"))).ok();
+    });
+    let ran = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the run ends by itself");
+    assert_eq!(ran, Ok(()));
+    assert_eq!(batch_rows(&path), [1]);
 }
 
 /// Segments under the default, batched, writes: rows pending when the sink

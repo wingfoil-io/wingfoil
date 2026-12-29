@@ -79,7 +79,17 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   Pinned by `the_default_batches_ticks_until_the_oldest_is_a_second_old` and
   `a_quiet_realtime_feed_is_written_when_the_interval_is_up`. `parquet` passes
   `None`: its file is unreadable until its footer is written, so an early
-  batch buys nothing.
+  batch buys nothing. **The due time saturates** (`BatchSink::due`), so
+  `Some(Duration::MAX)` means never, and a due time of `NanoTime::MAX` is not
+  scheduled: the kernel would sleep until it, holding open a run with nothing
+  else to do. Pinned by `a_flush_interval_too_long_to_come_up_never_does` and
+  `a_flush_interval_of_never_does_not_hold_a_realtime_run_open`.
+- **Rows pending with no open file are an error, reported once and dropped**
+  (`write_pending`, reached from `close_file` at teardown). That is what a
+  second run of a graph whose unsegmented, unpartitioned sink already finished
+  its file produces; it used to return `Ok` having written nothing. The core
+  is shared, so `parquet` behaves the same. Pinned by
+  `a_second_run_of_an_unsegmented_sink_is_an_error_not_lost_rows`.
 - **A file without the end-of-stream marker still reads** (arrow-ipc treats
   EOF at a message boundary as end of stream), which is what makes a crash
   lose only the pending rows and a mid-run read possible. EOF *inside* a
@@ -88,7 +98,13 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   kill**: a damaged length does it too. So it is damage, and an error, when a
   whole message follows (`whole_message_after`), when the segment's marker
   vouches for the file (`complete`), or when the stream ends before the file
-  does (a zeroed tail). Pinned by
+  does (a zeroed tail). **Both checks are judged on what the failed read saw,
+  not on the file as it is now**: the scan stops at the bytes that read had
+  taken (`EofProbe.read`), and the header check uses the length at open. A
+  live recorder finishes the batch and writes the next in between, and looking
+  at those bytes called a healthy capture damaged. Pinned by
+  `the_damage_scan_stops_where_the_failed_read_did` and
+  `the_header_check_uses_the_length_at_open` (unit tests in `mod.rs`). Pinned by
   `a_damaged_length_with_batches_after_it_is_an_error_not_a_short_file`,
   `a_zeroed_tail_is_an_error_not_an_early_end` and
   `damage_in_a_closed_segment_is_an_error_not_a_clean_stop`. A damaged length in
