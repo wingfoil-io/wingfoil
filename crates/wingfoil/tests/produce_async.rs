@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use futures::StreamExt;
 use wingfoil::async_source::produce_async;
 use wingfoil::prelude::*;
 use wingfoil::{NanoTime, RunFor, RunMode};
@@ -274,4 +275,45 @@ fn produce_async_honours_caller_runtime_override() {
     let mut r = g.build();
     r.run(HISTORICAL, RunFor::Forever).unwrap();
     assert_eq!(vec![1, 2], r.value(&acc));
+}
+
+/// A producer that panics sends nothing and closes nothing. The graph used to go
+/// on waiting for it, a historical run for ever and a realtime one until its
+/// bound; the panic is an error of the run. Run on a thread of its own, so that
+/// a hang fails the test instead of the job.
+#[test]
+fn produce_async_panic_aborts_the_run() {
+    for (mode, first) in [(HISTORICAL, true), (HISTORICAL, false)]
+        .into_iter()
+        .chain([(RunMode::RealTime, true), (RunMode::RealTime, false)])
+    {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let g = GraphBuilder::new();
+            let values = produce_async(
+                &g,
+                move |_p| async move {
+                    // In the closure's future, or in the stream it returns.
+                    assert!(!first, "boom before the stream");
+                    Ok(futures::stream::iter(0..3u64).map(|i| {
+                        assert!(i < 2, "boom at {i}");
+                        Ok((NanoTime::new(100 + i), i))
+                    }))
+                },
+                Some(4),
+            )
+            .unwrap();
+            let _sink = values.for_each(|_| Ok(()));
+            let run_for = RunFor::Duration(Duration::from_secs(3600));
+            let result = g.build().run(mode, run_for);
+            let _ = done.send(result.map_err(|e| format!("{e:#}")));
+        });
+        let error = finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the run ends")
+            .expect_err("with the panic as its error");
+        let boom = if first { "boom before" } else { "boom at 2" };
+        assert!(error.contains("the producer panicked"), "{error}");
+        assert!(error.contains(boom), "{error}");
+    }
 }

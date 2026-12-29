@@ -510,6 +510,20 @@ for row in rows {
 sender.close();   // the historical receiver needs the end-of-stream
 ```
 
+**A file is input, and it can be damaged.** What every file reader owes its
+caller, learned on `arrow` (`arrow/message.rs`, `tests/arrow_integrity.rs`):
+
+- **Hold a length against the bytes the file has before using it.** A decoder
+  that allocates what a header claims aborts the process, which no
+  `catch_unwind` stops. One that panics is only an error because
+  `produce_async` makes it one, and that error does not name the file.
+- **Say what the format cannot tell you.** If it has no checksum a flipped bit
+  is another value. Add one where the format has room for it, check it before
+  the rows it covers go out, and document exactly what is and is not covered.
+- **Test it by flipping bits**, seeded, on a thread with a time limit: every read
+  is an error or the original rows, never a hang. Reading a file while it is
+  being written is the other half, and must give no false alarm.
+
 ### Background thread over the channel (sync streaming client — realtime)
 
 **Use [`source_at_start`], not `g.channel()` + a wiring-time spawn.** A live
@@ -606,7 +620,11 @@ aborts the run. Pass `Some(n)` as `buffer_size` when a producer needs
 back-pressure — since register B5 this **is** applied in historical mode too
 (the producer paces itself against the graph's incremental drain via a
 per-group semaphore), giving legacy's bounded-memory pipelined replay; `None`
-is the unbounded default. There is a single `produce_async` — the earlier
+is the unbounded default. A panic in the producer, a client library's included,
+ends the run with an error; a thread you start yourself under `source_at_start`
+gets no such help, and one that dies without `close()` or `send_error` leaves a
+historical run waiting for ever, because the source keeps a sender of its own.
+There is a single `produce_async` — the earlier
 `produce_async_bounded` split was unified back to legacy's one signature.
 
 **Runtime ownership — the graph owns the runtime; pass no `&Handle`.** The
@@ -762,13 +780,15 @@ rather than to the graph. Prove the teardown path with a test that **fails** whe
 `finally` body is stubbed out (an aborted run whose rows were still buffered).
 `adapters::arrow` (`arrow/columnar.rs`'s `wire_batch_sink`) is the reference.
 
-**A file sink someone will leave running needs four answers.** `arrow`'s
+**A file sink someone will leave running needs five answers.** `arrow`'s
 `segments` is the worked case; settle them before the first capture is taken,
 because none can be added to a file afterwards.
 
 1. *What does a restart do to the file that is there?* `File::create` destroys
    it. Never reopen: `create_new` a numbered name, which also makes two processes
-   on one path safe with no lock file to recover after a kill.
+   on one path safe with no lock file to recover after a kill. And look at the
+   last one's end first: a clock that has gone back since makes one recorder read
+   as two, and at start is the last time anyone can do something about it.
 2. *What does a kill part-way through a write leave, and can the reader read it?*
    Do not trust a format's "crash-tolerant" label. Arrow IPC accepts end-of-file
    between messages and refuses it inside one, and our docs claimed otherwise
@@ -781,11 +801,20 @@ because none can be added to a file afterwards.
    against the previous behaviour to find what the rule misses.
 3. *Can a reader tell a quiet source from an absent recorder?* Only if the writer
    says when it started and stopped. Record the stop somewhere atomic (temp file
-   and rename), and let its absence mean "cut off".
+   and rename), and let its absence mean "cut off". Record too whether the
+   writer went on to another file: without that, a file lost later is
+   indistinguishable from a stop. A record that disagrees with its file is damage
+   and an error, not another way of being cut off.
 4. *Does it survive a real SIGKILL?* Test it with one: re-run the test binary on
    an `#[ignore]`d test as the child process
    (`a_killed_recorder_loses_nothing`), which needs no helper binary and works
    under nextest.
+5. *Does it hold the cycle that ended the run?* Not if its rows only arrive on a
+   stream: a node that fails stops the cycle before the sink. Take what is left
+   in the `stop` hook, from a buffer the nodes push into (`ArrowTap`), with each
+   row carrying its own engine time. Test it in **both** run modes: a segment's
+   end is the last cycle in a backtest and the wall clock in real time, so rows
+   written after the run can look right in the first and overlap in the second.
 
 **A second format on an existing core reuses it; it does not copy it.**
 `parquet` is built on `arrow`'s columnar core: the core module is
