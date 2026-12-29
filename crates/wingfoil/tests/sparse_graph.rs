@@ -296,35 +296,29 @@ fn sparse_work_is_independent_of_timer_count() {
 /// pins independence from the node *count*; this pins independence from graph
 /// *depth*, which was a real cost until the drain stopped walking empty buckets.
 ///
-/// The drain has to visit occupied layers in ascending order. Walking
-/// `0..=max_layer` and testing each bucket makes that `O(depth)` per cycle — and
-/// depth is not exotic: `fan` left-folds its branches into a binary merge chain,
-/// so a 256-way fan-in is a ~256-deep graph. A mostly-quiet graph then pays for
-/// its depth on every single cycle. The drain now finds occupied layers through
-/// a bitmask instead, so quiet depth costs `depth/64` word tests rather than
-/// `depth` bucket tests.
+/// The drain has to visit dirty nodes in order without testing every quiet one
+/// in between. When it ordered by layer, walking `0..=max_layer` and testing
+/// each bucket cost `O(depth)` per cycle, which a mostly-quiet graph paid on
+/// every single cycle. The drain now finds the next node through a two-level
+/// bitmask, which steps over 4096 quiet nodes at a time.
 ///
 /// The shape matters, and it is the benchmark's shape rather than the obvious
 /// one. Dangling quiet depth proves nothing: with nothing active above it,
-/// `max_layer` stays down at the hot chain and *no* strategy ever looks at those
-/// layers. The pathology needs an **active node sitting above the quiet depth** —
+/// *no* strategy ever looks at it. The pathology needs an **active node sitting above the quiet depth** —
 /// exactly what `hot.merge(&deep_quiet_chain)` produces, and exactly what `fan`
-/// emits, since its merge tree makes the join layer proportional to the branch
-/// count. Then `max_layer` is high on every cycle while nearly every bucket
-/// under it is empty.
+/// used to emit as a merge tree. Then the drain must cross the whole quiet
+/// chain on every cycle to reach the join.
 ///
-/// The metric is [`Runner::layer_visits`], which counts buckets opened *plus
-/// words examined looking for them*. Counting only the buckets would be a
-/// tautology: both strategies open the identical set, and differ solely in how
-/// much they examine to find it.
+/// The metric is [`Runner::scan_steps`], which counts words examined to find
+/// the next node. Counting only the nodes found would be a tautology: every
+/// strategy finds the same ones, and they differ solely in how much they
+/// examine to do it.
 ///
-/// The assertion is a ratio, not an equality. Quiet depth is not free even with
-/// the bitmask — it costs `depth/64` word tests per cycle — so what is pinned is
-/// that the per-cycle marginal cost of the extra depth is a *small fraction* of
-/// that depth. A walk of every bucket costs ~1 per layer per cycle and misses
-/// the bound by ~64x; the bitmask comes in at ~1/64 and passes with room to
-/// spare. Deterministic integers throughout — the margin absorbs implementation
-/// detail, not measurement noise.
+/// The assertion is a ratio, not an equality, because quiet nodes are not free
+/// even with the bitmask. What is pinned is that the per-cycle marginal cost of
+/// the extra depth is a *small fraction* of that depth: testing every layer
+/// costs ~1 per layer per cycle and misses the bound. Deterministic integers
+/// throughout — the margin absorbs implementation detail, not measurement noise.
 #[test]
 fn quiet_depth_does_not_cost_per_cycle() {
     const HOT: Duration = Duration::from_nanos(10);
@@ -334,14 +328,13 @@ fn quiet_depth_does_not_cost_per_cycle() {
     const SHORT: u32 = 200;
     const LONG: u32 = 2_200;
     /// The drain must examine at most `1/SKIP_FACTOR` of the quiet layers it
-    /// skips. Set well inside the bitmask's 64x so the gate tracks the property
-    /// and not the word size, but far outside a per-bucket walk's 1x.
+    /// skips. Set well inside what the bitmask manages so the gate tracks the
+    /// property and not the word size, but far outside a per-layer walk's 1x.
     const SKIP_FACTOR: u64 = 8;
 
     /// The same hot chain either way, joined to a quiet chain of `quiet_depth`
     /// merge/map pairs. The join is active every cycle and sits above the whole
-    /// quiet chain, so `max_layer` tracks the quiet depth even though none of it
-    /// fires.
+    /// quiet chain, so the drain has to cross it even though none of it fires.
     fn run_with_depth(quiet_depth: usize, cycles: u32) -> (u64, Vec<u64>) {
         let g = GraphBuilder::new();
 
@@ -357,12 +350,12 @@ fn quiet_depth_does_not_cost_per_cycle() {
             deep = deep.merge(&cold).map(|v| v.wrapping_add(1));
         }
 
-        // The join — active on every hot tick, layered above all the quiet depth.
+        // The join — active on every hot tick, ordered after all the quiet depth.
         let out = hot.merge(&deep).accumulate();
 
         let mut r = g.build();
         r.run(HISTORICAL, RunFor::Cycles(cycles)).unwrap();
-        (r.layer_visits(), r.value(&out))
+        (r.scan_steps(), r.value(&out))
     }
 
     /// What burying `DEEP - SHALLOW` quiet layers costs over a run of `cycles`.
@@ -385,9 +378,8 @@ fn quiet_depth_does_not_cost_per_cycle() {
 
     assert!(
         marginal * SKIP_FACTOR < extra_depth,
-        "each cycle examined {marginal} layer-scan steps for {extra_depth} quiet \
-         layers — expected under {} (a walk of every bucket costs ~1 per layer; \
-         the occupied-layer bitmask should cost ~1/64)",
+        "each cycle examined {marginal} scan steps for {extra_depth} quiet \
+         layers — expected under {} (testing every layer costs ~1 per layer)",
         extra_depth / SKIP_FACTOR
     );
 }
@@ -499,18 +491,16 @@ fn wide_fanout_is_correct() {
     }
 }
 
-/// Regression guard for the layered dispatch key: a node that reads a value
+/// Regression guard for the dispatch key: a node that reads a value
 /// **passively** must still drain *after* that value updates, even when the
 /// passive source sits **deeper** than the node's own active trigger.
 ///
 /// `trigger.sample(deep_chain)` is the minimal case — the sample's only active
-/// edge is a shallow trigger (layer 1), yet it passively reads a layer-4 chain.
-/// A dispatch `layer` computed from *active* edges alone would sort the sample
-/// (layer 1) ahead of the chain (layers 2..4) and read a **stale** value; the
-/// layer must count passive edges too, matching legacy wingfoil where every
-/// upstream — active or passive — raises the layer (`graph.rs:794`, and
-/// `fix_layers` at `graph.rs:1153`). The random-graph oracle only hits this
-/// probabilistically; this pins it deterministically.
+/// edge is a shallow trigger, yet it passively reads a chain three deep. A key
+/// computed from *active* edges alone — a layer, say — would sort the sample
+/// ahead of the chain and read a **stale** value. Wiring order respects both
+/// kinds of edge. The random-graph oracle only hits this probabilistically;
+/// this pins it deterministically.
 #[test]
 fn passive_read_of_deeper_node_sees_current_value() {
     // Returns (sampled series, deep series). Both tickers run at the same 1ns
@@ -520,15 +510,15 @@ fn passive_read_of_deeper_node_sees_current_value() {
     fn wire(g: &GraphBuilder) -> (Stream<Vec<u64>>, Stream<Vec<u64>>) {
         let src = g.ticker(Duration::from_nanos(1)).count();
         let deep = src
-            .map(|v| v.wrapping_mul(2)) // layer 2
-            .map(|v| v.wrapping_add(1)) // layer 3
-            .map(|v| v.wrapping_mul(10)); // layer 4
+            .map(|v| v.wrapping_mul(2))
+            .map(|v| v.wrapping_add(1))
+            .map(|v| v.wrapping_mul(10));
         let trigger = g.ticker(Duration::from_nanos(1));
         let sampled = deep.sample(&trigger);
         (sampled.accumulate(), deep.accumulate())
     }
 
-    // Differential: the layered sparse engine vs the index-order full-sweep
+    // Differential: the sparse engine vs the full-sweep
     // oracle must agree.
     let g_sparse = GraphBuilder::new();
     let (sampled_sparse, _deep_sparse) = wire(&g_sparse);
@@ -543,7 +533,7 @@ fn passive_read_of_deeper_node_sees_current_value() {
     assert_eq!(
         r_sparse.value(&sampled_sparse),
         r_full.value(&sampled_full),
-        "layered sparse and full-sweep disagree on a passive read of a deeper node"
+        "sparse and full-sweep disagree on a passive read of a deeper node"
     );
 
     // Direct freshness check: the sampled series must equal the deep series —
@@ -555,6 +545,6 @@ fn passive_read_of_deeper_node_sees_current_value() {
     assert_eq!(
         r.value(&sampled),
         r.value(&deep),
-        "sample read a stale deep value — the passive edge did not raise its layer"
+        "sample read a stale deep value — the passive edge did not order it"
     );
 }

@@ -1,8 +1,7 @@
 //! Runtime graph dynamism (feature `dynamic-graph`): appending nodes and
 //! splicing edges onto a *live* interpreted graph mid-run. Each test is a wingfoil
 //! twin of a legacy wingfoil `dynamic-graph` oracle (`legacy/wingfoil/src/graph.rs`
-//! `#[cfg(test)]`), reproducing its value/timing behaviour on the layered
-//! `(layer, index)` engine.
+//! `#[cfg(test)]`), reproducing its value/timing behaviour.
 #![cfg(feature = "dynamic-graph")]
 
 use std::time::Duration;
@@ -74,25 +73,22 @@ fn appended_node_reads_live_source_value() {
 }
 
 /// Twin of legacy's `layer_resort_after_deep_upstream_addition`
-/// (`graph.rs:2371`): splicing a *deep* node in as an active upstream of a
-/// *shallow* caller must lift the caller's layer above the deep node via
-/// `fix_layers`, even though the caller has the lower node index.
+/// (`graph.rs:2371`): splicing a node in as an active upstream of a caller
+/// wired *before* it must leave the caller ranked after it, even though the
+/// caller has the lower node index.
 #[test]
-fn add_upstream_deep_resorts_caller_layer() {
+fn add_upstream_deep_reorders_before_caller() {
     let g = GraphBuilder::new();
     let ticker = g.ticker(Duration::from_nanos(1));
-    let depth1 = ticker.count(); // layer above the ticker
-    let deep = depth1.map(|v: &u64| v * 2).map(|v: &u64| v + 1).handle(); // two layers deeper
-    // A shallow caller triggered directly by the ticker.
+    // Triggered directly by the ticker, and wired ahead of the chain it will read.
     let caller = ticker.map(|_| 0u64).handle();
+    let depth1 = ticker.count();
+    let deep = depth1.map(|v: &u64| v * 2).map(|v: &u64| v + 1).handle();
     let mut runner = g.build();
 
-    let deep_layer_before = runner.layer_of(deep);
-    let caller_layer_before = runner.layer_of(caller);
     assert!(
-        caller_layer_before <= deep_layer_before,
-        "precondition: caller starts at or below the deep node's layer \
-         (caller={caller_layer_before}, deep={deep_layer_before})"
+        runner.rank_of(caller) < runner.rank_of(deep),
+        "precondition: caller starts ahead of the deep node"
     );
 
     runner
@@ -104,13 +100,13 @@ fn add_upstream_deep_resorts_caller_layer() {
         })
         .unwrap();
 
-    // After the splice the caller must sit strictly above the deep node.
+    // After the splice the caller must run after the deep node.
     assert!(
-        runner.layer_of(caller) > runner.layer_of(deep),
-        "fix_layers must lift the caller above the deep upstream \
+        runner.rank_of(caller) > runner.rank_of(deep),
+        "the splice must move the deep upstream ahead of its caller \
          (caller={}, deep={})",
-        runner.layer_of(caller),
-        runner.layer_of(deep),
+        runner.rank_of(caller),
+        runner.rank_of(deep),
     );
 }
 
@@ -319,7 +315,7 @@ fn dynamic_group_maintains_a_live_price_book() {
     // `add` fires key 0 at cycle 1 and key 1 at cycle 2. `del` fires key 0 at
     // cycle 4, and a no-op delete of a non-existent key at cycle 5 — the latter
     // exists to trigger the group *early* (via its `del` edge) on a cycle where
-    // key 1's member also fires. Without `fix_layers` re-sorting the group above
+    // key 1's member also fires. Without the splice re-ordering the group after
     // its members, that early trigger drains the group before key 1's member,
     // so it would miss the cycle-5 price (50) and the book would hold a stale 30.
     let add = n
@@ -386,7 +382,7 @@ fn dynamic_group_with_store_supports_non_ord_hashmap_key() {
     let feed = n.map(|c: &u64| (SymbolId(c % 2), c * 10)).handle();
     // Same schedule as the BTreeMap oracle: add key0 at cycle 1, key1 at cycle
     // 2; delete key0 at cycle 4, with a no-op delete of a missing key at cycle 5
-    // to trigger the group early (the fix_layers exercise).
+    // to trigger the group early (the re-ordering exercise).
     let add = n
         .map_filter(|c: &u64| (SymbolId(if *c == 1 { 0 } else { 1 }), *c == 1 || *c == 2))
         .handle();
@@ -726,4 +722,459 @@ fn extension_combine_drops_a_new_source_that_has_not_ticked() {
         vec![vec![2u64], vec![3], vec![4], vec![5]],
         "the never-ticked source contributes nothing on the first run either"
     );
+}
+
+/// Names of nodes in the order they ran.
+type Log = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
+
+/// A `map` closure that records `name` and passes its input through.
+fn logging(log: &Log, name: &'static str) -> impl Fn(&u64) -> u64 + 'static {
+    let log = log.clone();
+    move |v| {
+        log.borrow_mut().push(name);
+        *v
+    }
+}
+
+/// Where a runtime splice lands in the cycle. The statically wired nodes keep
+/// their wiring order; an appended node nothing reads runs last; one spliced
+/// beneath a caller runs, with its own appended upstreams, just before that
+/// caller.
+#[test]
+fn a_spliced_node_runs_just_before_its_reader() {
+    let log: Log = Log::default();
+    let g = GraphBuilder::new();
+    let src = g.ticker(Duration::from_nanos(1)).count();
+    let _before = src.map(logging(&log, "before"));
+    let caller = src.map(logging(&log, "caller"));
+    let _after = src.map(logging(&log, "after"));
+    let _reader = caller.map(logging(&log, "reader"));
+    let (src, caller) = (src.handle(), caller.handle());
+
+    let mut runner = g.build();
+    let l = log.clone();
+    runner
+        .run_dynamic(HISTORICAL, RunFor::Cycles(4), move |ext, cycle| {
+            l.borrow_mut().push("|");
+            match cycle {
+                1 => {
+                    ext.map(src, logging(&l, "loose"));
+                    let up = ext.map(src, logging(&l, "up_1"));
+                    let new = ext.map(up, logging(&l, "new_1"));
+                    ext.add_upstream(caller, new, true, false);
+                }
+                2 => {
+                    let new = ext.map(src, logging(&l, "new_2"));
+                    ext.add_upstream(caller, new, false, false);
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .expect("run");
+
+    let expected = [
+        "before caller after reader |",
+        "before up_1 new_1 caller after reader loose |",
+        "before up_1 new_1 new_2 caller after reader loose |",
+        "before up_1 new_1 new_2 caller after reader loose |",
+    ]
+    .join(" ");
+    assert_eq!(expected, log.borrow().join(" "));
+}
+
+/// Splicing an *existing* node that was wired after its new reader. It has to
+/// move, and takes with it what it reads that also sat after the reader — along
+/// a passive edge here — but nothing it does not read.
+#[test]
+fn splicing_a_later_static_node_moves_only_what_it_reads() {
+    let log: Log = Log::default();
+    let g = GraphBuilder::new();
+    let tick = g.ticker(Duration::from_nanos(1));
+    let src = tick.count();
+    let caller = src.map(logging(&log, "caller"));
+    let deep = src.map(logging(&log, "deep"));
+    let _unrelated = src.map(logging(&log, "unrelated"));
+    let late = deep.sample(&tick).map(logging(&log, "late"));
+    let _last = src.map(logging(&log, "last"));
+    let (caller, late) = (caller.handle(), late.handle());
+
+    let mut runner = g.build();
+    let l = log.clone();
+    runner
+        .run_dynamic(HISTORICAL, RunFor::Cycles(2), move |ext, cycle| {
+            l.borrow_mut().push("|");
+            if cycle == 1 {
+                ext.add_upstream(caller, late, true, false);
+            }
+            Ok(())
+        })
+        .expect("run");
+
+    assert_eq!(
+        "caller deep unrelated late last | deep late caller unrelated last |",
+        log.borrow().join(" ")
+    );
+}
+
+/// A `dynamic_group` whose members read a stream wired *after* the group, with
+/// the group also triggered early by its own `add` edge: it must still see the
+/// member's value from the same cycle.
+#[test]
+fn a_group_reads_fresh_values_from_a_member_on_a_later_stream() {
+    let g = GraphBuilder::new();
+    let n = g.ticker(Duration::from_nanos(1)).count();
+    // A new key every cycle, so the group fires every cycle on its own account.
+    let add = n.handle();
+    let del = n.map_filter(|c: &u64| (*c, false)).handle();
+    let late = std::rc::Rc::new(std::cell::Cell::new(None));
+    let late_in = late.clone();
+    let seen = g.with_builder(|b| {
+        b.dynamic_group(
+            add,
+            del,
+            move |ext: &mut Extension<'_>, _k: u64| {
+                let feed = late_in.get().expect("wired below, before the run");
+                ext.map(feed, |v: &u64| *v)
+            },
+            Vec::<(u64, u64)>::new(),
+            |seen: &mut Vec<(u64, u64)>, k: &u64, v: &u64| seen.push((*k, *v)),
+            |_, _| {},
+        )
+    });
+    late.set(Some(n.map(|c: &u64| c * 10).handle()));
+
+    let mut runner = g.build();
+    runner
+        .run_dynamic(HISTORICAL, RunFor::Cycles(4), |_, _| Ok(()))
+        .expect("run");
+
+    // Cycle `c` sees `c * 10` from every key added before it.
+    assert_eq!(
+        vec![(1, 20), (1, 30), (2, 30), (1, 40), (2, 40), (3, 40)],
+        runner.value(seen)
+    );
+}
+
+/// No dispatch order can serve a cycle, so the splice that would close one is
+/// refused, and the run ends with an error that names both nodes. A node cannot
+/// read itself either.
+#[test]
+fn a_splice_that_closes_a_cycle_ends_the_run_with_an_error() {
+    for onto_itself in [false, true] {
+        let g = GraphBuilder::new();
+        let a = g.ticker(Duration::from_nanos(1)).count();
+        let b = a.map(|v| *v).map(|v| *v);
+        let fired = b.count();
+        let (a, b) = (a.handle(), b.handle());
+        let new = if onto_itself { a } else { b };
+        let mut runner = g.build();
+        let err = runner
+            .run_dynamic(HISTORICAL, RunFor::Cycles(5), |ext, cycle| {
+                if cycle == 2 {
+                    ext.add_upstream(a, new, true, true);
+                }
+                Ok(())
+            })
+            .expect_err("a cycle must be refused");
+        let err = format!("{err:#}");
+        assert!(err.contains("would close a cycle"), "{err}");
+        assert_eq!(2, runner.value(&fired), "the run ends at that boundary");
+
+        // The edge was not made, so the graph still runs.
+        runner
+            .run_dynamic(HISTORICAL, RunFor::Cycles(5), |_, _| Ok(()))
+            .expect("the graph is unchanged");
+        assert_eq!(5, runner.value(&fired));
+    }
+}
+
+/// The same refusal from inside the graph: a `dynamic_group` whose factory
+/// builds a member over the group's own output.
+#[test]
+fn a_group_member_that_reads_the_group_ends_the_run_with_an_error() {
+    let g = GraphBuilder::new();
+    let n = g.ticker(Duration::from_nanos(1)).count();
+    let never = n.map_filter(|c: &u64| (*c, false)).handle();
+    let group = std::rc::Rc::new(std::cell::Cell::new(None));
+    let group_in = group.clone();
+    let handle = g.with_builder(|b| {
+        b.dynamic_group(
+            n.handle(),
+            never,
+            move |ext: &mut Extension<'_>, _k: u64| {
+                ext.map(group_in.get().expect("set before the run"), |v: &u64| *v)
+            },
+            0u64,
+            |total: &mut u64, _k: &u64, v: &u64| *total += v,
+            |_, _| {},
+        )
+    });
+    group.set(Some(handle));
+    let err = g
+        .build()
+        .run_dynamic(HISTORICAL, RunFor::Cycles(5), |_, _| Ok(()))
+        .expect_err("a cycle must be refused");
+    assert!(
+        format!("{err:#}").contains("would close a cycle"),
+        "{err:#}"
+    );
+}
+
+/// What every node in [`random_splices_match_a_naive_reference`] does when it
+/// runs: read the latest value of **everything** it is wired to, active or
+/// passive, static or spliced. A node run before one it reads computes from a
+/// stale value, so the values check the order as well as the log does.
+#[derive(Default)]
+struct Table {
+    ups: Vec<Vec<usize>>,
+    values: Vec<u64>,
+    log: Vec<(usize, u64)>,
+}
+
+impl Table {
+    fn add(&mut self, ups: &[usize]) -> usize {
+        self.ups.push(ups.to_vec());
+        self.values.push(0);
+        self.values.len() - 1
+    }
+
+    /// Run node `id`; whether a filtering node ticks is read off the value.
+    fn visit(&mut self, id: usize) -> u64 {
+        let seed = self.values[id].wrapping_mul(31).wrapping_add(id as u64 + 1);
+        let v = self.ups[id].iter().fold(seed, |acc, &u| {
+            acc.wrapping_mul(6364136223846793005)
+                .wrapping_add(self.values[u])
+        });
+        self.values[id] = v;
+        self.log.push((id, v));
+        v
+    }
+}
+
+/// Whether a filtering node ticks on `v`.
+fn passes(v: u64) -> bool {
+    !(v >> 7).is_multiple_of(3)
+}
+
+/// The engine's dispatch rule written the slow, obvious way: a `Vec` of nodes in
+/// the order they run, and a scan of all of it per cycle.
+#[derive(Default)]
+struct Reference {
+    table: Table,
+    order: Vec<usize>,
+    /// The upstreams that trigger each node; `table.ups` holds the passive ones too.
+    triggers: Vec<Vec<usize>>,
+    filters: Vec<bool>,
+}
+
+impl Reference {
+    fn add(&mut self, active: &[usize], passive: &[usize], filters: bool) -> usize {
+        let id = self.table.add(&[active, passive].concat());
+        self.order.push(id);
+        self.triggers.push(active.to_vec());
+        self.filters.push(filters);
+        id
+    }
+
+    fn at(&self, id: usize) -> usize {
+        self.order.iter().position(|&n| n == id).expect("wired")
+    }
+
+    /// Everything `id` reads, directly or not, and itself.
+    fn cone(&self, id: usize) -> Vec<usize> {
+        let mut cone = vec![id];
+        let mut next = 0;
+        while next < cone.len() {
+            for &u in &self.table.ups[cone[next]] {
+                if !cone.contains(&u) {
+                    cone.push(u);
+                }
+            }
+            next += 1;
+        }
+        cone
+    }
+
+    fn splice(&mut self, caller: usize, new: usize, active: bool) {
+        let at = self.at(caller);
+        if self.at(new) > at {
+            let cone = self.cone(new);
+            let (moving, staying): (Vec<_>, Vec<_>) = self
+                .order
+                .split_off(at)
+                .into_iter()
+                .partition(|n| cone.contains(n));
+            self.order.extend(moving);
+            self.order.extend(staying);
+        }
+        self.table.ups[caller].push(new);
+        if active {
+            self.triggers[caller].push(new);
+        }
+    }
+
+    fn remove(&mut self, id: usize) {
+        for ups in self.table.ups.iter_mut().chain(&mut self.triggers) {
+            ups.retain(|&u| u != id);
+        }
+        self.table.ups[id].clear();
+        self.triggers[id].clear();
+    }
+
+    /// One cycle in which `roots` fire of their own accord.
+    fn cycle(&mut self, roots: &[usize]) {
+        let mut ticked = vec![false; self.order.len()];
+        for at in 0..self.order.len() {
+            let id = self.order[at];
+            for &u in &self.table.ups[id] {
+                assert!(self.at(u) < at, "the reference itself is out of order");
+            }
+            if roots.contains(&id) || self.triggers[id].iter().any(|&u| ticked[u]) {
+                let v = self.table.visit(id);
+                ticked[id] = !self.filters[id] || passes(v);
+            }
+        }
+    }
+}
+
+/// Random static graphs, mutated at random cycle boundaries — nodes appended,
+/// edges spliced between any two nodes old or new, active and passive, nodes
+/// removed — run by the engine and by [`Reference`]. Same nodes, same order,
+/// same values. The mutated graph is then run again, on both dispatchers.
+#[test]
+fn random_splices_match_a_naive_reference() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use wingfoil::interp::{Dispatch, Handle};
+
+    /// The slower of the two tickers fires every this many cycles.
+    const SLOW: u64 = 3;
+    const FIRST: u32 = 25;
+    const AGAIN: u32 = 7;
+
+    let mut spliced_back = 0;
+    for seed in 0..300u64 {
+        let mut rng = seed;
+        let mut rand = move |n: usize| {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as usize % n
+        };
+        let table = Rc::new(RefCell::new(Table::default()));
+        let visit = |id: usize| {
+            let table = table.clone();
+            move || table.borrow_mut().visit(id)
+        };
+        let mut reference = Reference::default();
+
+        let g = GraphBuilder::new();
+        let mut nodes: Vec<Handle<u64>> = Vec::new();
+        let mut streams: Vec<Stream<u64>> = Vec::new();
+        for period in [1, SLOW] {
+            let run = visit(reference.add(&[], &[], false));
+            table.borrow_mut().add(&[]);
+            streams.push(g.ticker(Duration::from_nanos(period)).map(move |_| run()));
+        }
+        for _ in 0..3 + rand(10) {
+            let (a, b) = (rand(streams.len()), rand(streams.len()));
+            let id = streams.len();
+            let run = visit(id);
+            let kind = rand(4);
+            let (active, passive, stream): (&[usize], &[usize], _) = match kind {
+                0 => (&[a], &[], streams[a].map(move |_| run())),
+                1 => (
+                    &[a, b],
+                    &[],
+                    streams[a].join(&streams[b], move |_, _| run()),
+                ),
+                2 => (
+                    &[a],
+                    &[b],
+                    streams[a].join_passive(&streams[b], move |_, _| run()),
+                ),
+                _ => (
+                    &[a],
+                    &[],
+                    streams[a].map_filter(move |_| {
+                        let v = run();
+                        (v, passes(v))
+                    }),
+                ),
+            };
+            table.borrow_mut().add(&[active, passive].concat());
+            reference.add(active, passive, kind == 3);
+            streams.push(stream);
+        }
+        nodes.extend(streams.iter().map(|s| s.handle()));
+
+        let mut removed: Vec<bool> = vec![false; nodes.len()];
+        let mut runner = g.build();
+        let mut boundary = |ext: &mut Extension<'_>, cycle: u64| {
+            let roots: &[usize] = if (cycle - 1).is_multiple_of(SLOW) {
+                &[0, 1]
+            } else {
+                &[0]
+            };
+            reference.cycle(roots);
+            for _ in 0..rand(3) {
+                let live: Vec<usize> = (0..nodes.len()).filter(|&n| !removed[n]).collect();
+                let (a, b) = (live[rand(live.len())], live[rand(live.len())]);
+                match rand(6) {
+                    0 | 1 => {
+                        let id = nodes.len();
+                        let run = visit(id);
+                        table.borrow_mut().add(&[a]);
+                        nodes.push(ext.map(nodes[a], move |_| run()));
+                        reference.add(&[a], &[], false);
+                        removed.push(false);
+                    }
+                    2 if a > 1 && live.len() > 4 => {
+                        ext.remove(nodes[a])?;
+                        reference.remove(a);
+                        let mut t = table.borrow_mut();
+                        t.ups.clone_from(&reference.table.ups);
+                        removed[a] = true;
+                    }
+                    kind => {
+                        // The roots are fed by nodes the reference does not model.
+                        if a > 1 && !reference.cone(b).contains(&a) {
+                            spliced_back += usize::from(reference.at(b) > reference.at(a));
+                            ext.add_upstream(nodes[a], nodes[b], kind != 3, false);
+                            table.borrow_mut().ups[a].push(b);
+                            reference.splice(a, b, kind != 3);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        runner
+            .run_dynamic(HISTORICAL, RunFor::Cycles(FIRST), &mut boundary)
+            .expect("run");
+        assert_eq!(reference.table.log, table.borrow().log, "seed {seed}");
+
+        // A plain `run` restarts the tickers and keeps the mutated graph.
+        for dispatch in [Dispatch::Sparse, Dispatch::FullSweep] {
+            runner = runner.with_dispatch(dispatch);
+            runner
+                .run(HISTORICAL, RunFor::Cycles(AGAIN))
+                .expect("run again");
+            for cycle in 0..u64::from(AGAIN) {
+                let roots: &[usize] = if cycle.is_multiple_of(SLOW) {
+                    &[0, 1]
+                } else {
+                    &[0]
+                };
+                reference.cycle(roots);
+            }
+            assert_eq!(
+                reference.table.log,
+                table.borrow().log,
+                "seed {seed}, run again on {dispatch:?}"
+            );
+        }
+    }
+    assert!(spliced_back > 500, "only {spliced_back} splices reordered");
 }

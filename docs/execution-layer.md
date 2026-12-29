@@ -172,6 +172,12 @@ price guard becomes the strategy's. `Lifetime` is `GoodTillCancel` or `Day`.
 `retake` spaces two crosses on one instrument, so an IOC the venue killed
 does not wake a fresh cross every instant.
 
+**Repricing within a burst.** Use `.reading(Oms::coalesced)` to see how many
+extra desireds the OMS has merged before planning requests. Five updates to
+one bid in a burst add four to the total. One update in each of five bursts
+adds zero. A stop on the same instrument counts separately. Only a
+request that already waited on a meter can count towards `Pacing::superseded`.
+
 **The budget.** [`rate_limit`](../crates/wingfoil/src/trading/execution/rate_limit.rs)
 holds the venue's order-entry limits as stated: an `OrderRate` of two
 `Terms` (trading, and cancel-all) and a headroom. `OrderRate::stated` is the

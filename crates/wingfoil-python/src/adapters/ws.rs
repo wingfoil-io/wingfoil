@@ -6,6 +6,9 @@
 //! | `ws_sub(graph, url, …)` | [`ws_sub`](wingfoil::adapters::ws::ws_sub) | live frame source |
 //! | `WsConnection(graph, url, …)` | [`ws_connect`](wingfoil::adapters::ws::ws_connect) | handle: `.messages`, `.status`, `.send()`, `.send_stream()` |
 //!
+//! [`ws_items`](wingfoil::adapters::ws::ws_items), the multiplexed stream the
+//! two are split from, is not bound (deviation register D31).
+//!
 //! Not to be confused with `WebServer` (the [`web`](super::web) binding), which
 //! is the WebSocket *server* a browser connects to. This one dials out to
 //! someone else's venue.

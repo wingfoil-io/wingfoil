@@ -112,6 +112,14 @@ needs `KDB_LICENSE_B64` to build its image, and a `pull_request` run from a
 fork gets no secrets, so mirroring it would fail every external PR while
 passing internal ones.
 
+For a Python integration test, pass the adapter's Cargo feature to
+[`build-python-adapter`](../actions/build-python-adapter/action.yml) in
+`features` (`zmq,etcd` for discovery). The action builds just those bindings
+in `crates/wingfoil-python/.venv`. Use `extra-package` for a test dependency
+such as `websockets`. Keep the service setup, import checks and `pytest -m`
+selection in the workflow. Include `.github/actions/build-python-adapter/**`
+in each path filter so changes to the action exercise its callers.
+
 Every push/PR workflow declares a `concurrency` group so a superseded PR push
 cancels its predecessor. The group name is a literal per file rather than
 `${{ github.workflow }}` — under `workflow_call` that expression resolves to

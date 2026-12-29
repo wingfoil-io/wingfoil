@@ -23,7 +23,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
 use wingfoil::adapters::ws::{
-    WsBackoff, WsConfig, WsMessage, WsSinkOps, WsStatus, ws_connect, ws_sub,
+    WsBackoff, WsConfig, WsItem, WsMessage, WsSinkOps, WsStatus, ws_connect, ws_items, ws_sub,
 };
 use wingfoil::prelude::*;
 use wingfoil::{NanoTime, RunFor, RunMode};
@@ -814,5 +814,157 @@ fn frames_sent_before_connect_are_queued() -> anyhow::Result<()> {
         "a frame queued before connect should still be delivered, got {:?}",
         server.received()
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The multiplexed stream, and capturing it
+// ---------------------------------------------------------------------------
+
+/// Every item `stream` ticked, with the engine time of its cycle.
+fn timed_items(stream: &Stream<Burst<WsItem>>) -> Arc<Mutex<Vec<(NanoTime, WsItem)>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    stream
+        .with_time()
+        .for_each(move |(time, burst): &(NanoTime, Burst<WsItem>)| {
+            let mut seen = sink.lock().expect("collector mutex poisoned");
+            seen.extend(burst.iter().map(|item| (*time, item.clone())));
+            Ok(())
+        });
+    seen
+}
+
+#[test]
+fn ws_items_carries_frames_and_transitions_in_the_order_they_happened() -> anyhow::Result<()> {
+    let server = TestServer::start(Behaviour::SendThenClose(vec!["a".into(), "b".into()]))?;
+
+    let g = GraphBuilder::new();
+    let (items, _sender) = ws_items(
+        &g,
+        RunMode::RealTime,
+        WsConfig::new(server.url()).backoff(quick_backoff(None)),
+    )?;
+    let seen = timed_items(&items);
+    g.build()
+        .run(RunMode::RealTime, RunFor::Duration(RUN_FOR))?;
+
+    let seen: Vec<WsItem> = seen
+        .lock()
+        .expect("collector mutex poisoned")
+        .iter()
+        .map(|(_, item)| item.clone())
+        .collect();
+    let text = |s: &str| WsItem::Message(WsMessage::Text(s.to_owned()));
+    let first_connection = [
+        WsItem::Status(WsStatus::Connected),
+        text("a"),
+        text("b"),
+        WsItem::Status(WsStatus::Reconnecting { attempt: 1 }),
+        WsItem::Status(WsStatus::Connected),
+        text("a"),
+    ];
+    assert!(
+        seen.starts_with(&first_connection),
+        "unexpected order: {seen:?}"
+    );
+    Ok(())
+}
+
+/// The backtest of a live session: `ws_items` written with the `arrow` sink,
+/// read back with `arrow_read`, gives the same items at the same engine times,
+/// across a reconnect.
+#[cfg(feature = "arrow")]
+#[test]
+fn a_captured_session_replays_as_it_ran() -> anyhow::Result<()> {
+    use serde::{Deserialize, Serialize};
+    use wingfoil::adapters::arrow::{ArrowSinkOps, arrow_read};
+    use wingfoil::adapters::ws::WsItemOps;
+
+    /// An item as a flat row: `frame`, or the status, in `kind`.
+    #[derive(Clone, Default, Serialize, Deserialize)]
+    struct Row {
+        kind: String,
+        attempt: u32,
+        text: String,
+    }
+
+    /// The row read back, naming the sink's `time` column.
+    #[derive(Clone, Default, Deserialize)]
+    struct Captured {
+        time: i64,
+        kind: String,
+        attempt: u32,
+        text: String,
+    }
+
+    fn row(item: &WsItem) -> Row {
+        let (kind, attempt, text) = match item {
+            WsItem::Message(message) => ("frame", 0, message.as_text().unwrap_or_default()),
+            WsItem::Status(WsStatus::Connected) => ("connected", 0, ""),
+            WsItem::Status(WsStatus::Reconnecting { attempt }) => ("reconnecting", *attempt, ""),
+            WsItem::Status(WsStatus::Failed) => ("failed", 0, ""),
+            WsItem::Status(_) => ("disconnected", 0, ""),
+        };
+        Row {
+            kind: kind.to_owned(),
+            attempt,
+            text: text.to_owned(),
+        }
+    }
+
+    fn item(row: &Captured) -> WsItem {
+        match row.kind.as_str() {
+            "frame" => WsItem::Message(WsMessage::Text(row.text.clone())),
+            "connected" => WsItem::Status(WsStatus::Connected),
+            "reconnecting" => WsItem::Status(WsStatus::Reconnecting {
+                attempt: row.attempt,
+            }),
+            "failed" => WsItem::Status(WsStatus::Failed),
+            _ => WsItem::Status(WsStatus::Disconnected),
+        }
+    }
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "wf_ws_capture_{}_{}.arrows",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let server = TestServer::start(Behaviour::SendThenClose(vec!["a".into(), "b".into()]))?;
+
+    let g = GraphBuilder::new();
+    let (items, _sender) = ws_items(
+        &g,
+        RunMode::RealTime,
+        WsConfig::new(server.url()).backoff(quick_backoff(None)),
+    )?;
+    let _capture = items
+        .map(|burst| burst.iter().map(row).collect::<Burst<Row>>())
+        .arrow_write(&path)?;
+    let live = timed_items(&items);
+    g.build()
+        .run(RunMode::RealTime, RunFor::Duration(RUN_FOR))?;
+
+    let g = GraphBuilder::new();
+    let items = arrow_read(&g, &path, |row: &Captured| NanoTime::new(row.time as u64))?
+        .map(|burst| burst.iter().map(item).collect::<Burst<WsItem>>());
+    let replayed = timed_items(&items);
+    // The two halves a graph is wired to split off a replay as they do a socket.
+    let frames = collector(&items.ws_messages());
+    g.build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)?;
+    let _ = std::fs::remove_file(&path);
+
+    let live = live.lock().expect("collector mutex poisoned").clone();
+    let replayed = replayed.lock().expect("collector mutex poisoned").clone();
+    assert!(
+        live.iter()
+            .any(|(_, item)| matches!(item, WsItem::Status(WsStatus::Reconnecting { .. }))),
+        "the session should hold a reconnect: {live:?}"
+    );
+    assert_eq!(live, replayed);
+    let frames = texts(&frames.lock().expect("collector mutex poisoned"));
+    assert!(frames.starts_with(&["a".to_owned(), "b".to_owned(), "a".to_owned()]));
     Ok(())
 }

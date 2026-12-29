@@ -7,6 +7,7 @@ on:
     branches: [ "main" ]
     paths:
       - '.github/workflows/redis-integration.yml'
+      - '.github/actions/build-python-adapter/**'
       - 'crates/wingfoil/src/adapters/redis**'
       - 'crates/wingfoil/tests/redis_integration.rs'
       - 'crates/wingfoil-python/src/adapters/redis.rs'
@@ -15,6 +16,7 @@ on:
     branches: [ "main" ]
     paths:
       - '.github/workflows/redis-integration.yml'
+      - '.github/actions/build-python-adapter/**'
       - 'crates/wingfoil/src/adapters/redis**'
       - 'crates/wingfoil/tests/redis_integration.rs'
       - 'crates/wingfoil-python/src/adapters/redis.rs'
@@ -118,23 +120,10 @@ jobs:
           done
           nc -z localhost 6379 || (echo "redis never became ready" && exit 1)
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-          cache: "pip"
-          cache-dependency-path: crates/wingfoil-python/pyproject.toml
-
-      - name: Install patchelf
-        # maturin uses it to build the extension module on Linux.
-        run: sudo apt-get install -y patchelf
-
       - name: Build the Python bindings
-        working-directory: crates/wingfoil-python
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install maturin pytest
-          .venv/bin/maturin develop
+        uses: ./.github/actions/build-python-adapter
+        with:
+          features: redis
 
       - name: Run Python redis integration tests
         working-directory: crates/wingfoil-python

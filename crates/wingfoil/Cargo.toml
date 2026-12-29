@@ -91,9 +91,9 @@ serde-aux = { version = "4.7.0", optional = true }
 # arrow-rs sub-crates rather than the `arrow` umbrella (which would add
 # arrow-cast/-csv/-json/-ord/-row/-string for nothing): `arrow-array` /
 # `arrow-schema` are the batch and schema types the adapter builds, and
-# `arrow-ipc` is the stream reader/writer — default features off, so no lz4 /
-# zstd codecs (the sink writes uncompressed batches; readers of compressed
-# streams written elsewhere are out of scope). `serde_arrow` converts serde
+# `arrow-ipc` is the stream reader/writer — default features off, so no codecs:
+# the `arrow-zstd` feature turns its zstd one on (a C library, hence opt-in),
+# and lz4 is not offered. `serde_arrow` converts serde
 # records to and from Arrow batches, so a record type is the same plain
 # `Serialize`/`Deserialize` struct the csv adapter takes; its `arrow-60`
 # feature must track the arrow-rs major above. Floors are what the lock
@@ -426,7 +426,7 @@ async = ["dep:tokio", "dep:futures", "tokio/sync"]
 csv = ["dep:csv", "dep:serde-aux", "async", "dep:async-stream"]
 # Apache Arrow IPC streaming-format replay source + file sink. Same lazy,
 # bounded `produce_async` replay as `csv` (so `async` + `async-stream`), reading
-# one record batch at a time; the sink stays synchronous and flushes every tick.
+# one record batch at a time; the sink stays synchronous and writes in batches.
 arrow = [
     "dep:arrow-array",
     "dep:arrow-schema",
@@ -435,6 +435,10 @@ arrow = [
     "async",
     "dep:async-stream",
 ]
+# Zstandard-compressed Arrow IPC: `ArrowCompression::Zstd` on the sink, and the
+# decoder for reading such files back. Its own feature because zstd is a C
+# library, which plain `arrow` does not need.
+arrow-zstd = ["arrow", "arrow-ipc/zstd"]
 # Apache Parquet replay source + file sink over the `arrow` columnar core.
 # `parquet` with default features off: the Arrow reader/writer plus two codecs
 # (snappy, the format's de-facto default, and zstd) rather than the full roster.
@@ -623,9 +627,9 @@ fix = ["dep:rustls", "dep:webpki-roots", "dep:kanal", "chrono/now"]
 fix-integration-test = ["fix"]
 # Runtime graph dynamism: append nodes and splice edges into a live graph
 # mid-run (`Runner::run_dynamic` + `Extension`). Mirrors legacy wingfoil's
-# `dynamic-graph` feature; off the default hot path until wired in. The layered
-# `(layer, index)` dispatch it relies on is always on (it is byte-identical to
-# the old index order on static graphs). Fixed-topology *routing*
+# `dynamic-graph` feature; off the default hot path until wired in. The ranked
+# dispatch it relies on is always on (a node's rank is its wiring index until
+# a splice moves it). Fixed-topology *routing*
 # (`Builder::demux` / `demux_map` / `demux_it`) is **not** behind this feature —
 # it mutates nothing, and legacy's `nodes/demux.rs` is ungated too.
 dynamic-graph = []
@@ -882,6 +886,11 @@ path = "examples/core/async_source/main.rs"
 required-features = ["async"]
 
 # --- Adapters ----------------------------------------------------------------
+
+[[example]]
+name = "ws_capture"
+path = "examples/adapters/ws_capture/main.rs"
+required-features = ["ws", "arrow"]
 
 [[example]]
 name = "arrow_adapter"

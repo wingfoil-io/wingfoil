@@ -31,13 +31,15 @@ transport half of the story whose vocabulary half is
 | `WsStatus` | value | `Disconnected` (default) / `Connected` / `Reconnecting { attempt }` / `Failed` |
 | `WsSender::send()` | handle | non-blocking queue push; safe from a cycle or any thread |
 | `WsSinkOps::ws_send(&sender)` | sink trait | on `Stream<Burst<WsMessage>>` **and** `Stream<WsMessage>` |
-| `WsItem` / `WsItemOps` | plumbing | the multiplexed item and its demux; public only because the ops are |
+| `ws_items(g, run_mode, cfg)` | source | the connection as one `Stream<Burst<WsItem>>` plus the sender; the stream to capture for a replay |
+| `WsItem` / `WsItemOps` | plumbing | the multiplexed item and its demux; apply the demux to `ws_items` or to a replay of it |
 
 ## What to know before changing it
 
-- **Realtime only.** Both factories reject `RunMode::HistoricalFrom` at wiring
-  (register B2). A live socket has no historical timeline; record frames and
-  replay the recording for a backtest.
+- **Realtime only.** All three factories reject `RunMode::HistoricalFrom` at wiring
+  (register B2). A live socket has no historical timeline; for a backtest,
+  capture `ws_items` with a file sink (`arrow_write`) and replay that through
+  the same `ws_messages` / `ws_status` split — the `ws_capture` example.
 - **Wiring validates, `start()` connects.** The URL scheme, the TLS feature and
   the run mode are checked at wiring and return `Err`. A *connection* failure is
   not a wiring error — it is retried per `WsBackoff`.
@@ -115,7 +117,7 @@ Two worth flagging here because they depart from `/new-adapter`:
    untouched exactly as the step requires.
 2. **`WsItem` and `WsItemOps` are public** although they are plumbing. The
    `#[op(build = …)]` impls are public, so their input type cannot be private.
-   Neither factory returns a `WsItem`.
+   `ws_items` returns the multiplexed stream, for capture and replay.
 
 ## Tests
 
@@ -134,14 +136,17 @@ Tier 1 only — the loopback server is started by the test file.
   closes**), the outbound sender (including frames queued before connect), and
   on-connect payloads (**rendered fresh on every connect**, ahead of the queued
   backlog, appended after the static list, and not rendered for a connect that
-  never completed).
+  never completed), `ws_items` carrying frames and transitions in order across
+  a reconnect, and — with `arrow` on as well — **a captured session replaying
+  as the same items at the same engine times**.
 
 These assert **values, not tick times**: a realtime-only source stamps
 wall-clock reads, so there is nothing deterministic to assert about its
-timestamps. The historical-determinism convention applies to replay sources.
+timestamps. The one exception is the capture test, which asserts that a replay
+ticks at whatever times the live run did.
 
 ```bash
-cargo test -p wingfoil --features ws --test ws_adapter
+cargo test -p wingfoil --features ws,arrow --test ws_adapter   # `ws` alone skips the capture test
 cargo test -p wingfoil --features ws --lib adapters::ws
 ```
 

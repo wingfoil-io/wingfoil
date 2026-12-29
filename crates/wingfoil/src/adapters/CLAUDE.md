@@ -23,7 +23,7 @@ adapter: Claude Code loads a nested `CLAUDE.md` only when it reads a file
 | Adapter | Code | Feature | Legacy twin |
 |---|---|---|---|
 | [aeron](aeron/CLAUDE.md) | `aeron/` | `aeron` or `aeron-rs` | yes |
-| [arrow](arrow/CLAUDE.md) | `arrow/` | `arrow` | **wingfoil-only** |
+| [arrow](arrow/CLAUDE.md) | `arrow/` | `arrow` (+ `arrow-zstd`) | **wingfoil-only** |
 | [augurs](augurs/CLAUDE.md) | `augurs/` | `augurs` | yes |
 | [cache](cache/CLAUDE.md) | `cache/` | `cache` | module yes, CLAUDE.md no |
 | [csv](csv/CLAUDE.md) | `csv/` | `csv` | yes |

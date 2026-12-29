@@ -152,7 +152,7 @@ fn build() -> (GraphBuilder, Stream<PriceBook>, Driver) {
     // fires it is spliced in at runtime — and publishes the shared book
     // whenever one of those members ticks, which is legacy's
     // `cycle() -> ticked` shape. `tap_del` is declared **passive**: it never
-    // triggers the aggregator, but it lifts the aggregator's layer above the
+    // triggers the aggregator, but it orders the aggregator after the
     // tap, so the in-cycle removal above is ordered before the publish by the
     // scheduler rather than by luck.
     let aggregator: Stream<PriceBook> =

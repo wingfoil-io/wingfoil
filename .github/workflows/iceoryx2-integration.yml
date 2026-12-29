@@ -7,6 +7,7 @@ on:
     branches: [ "main" ]
     paths:
       - '.github/workflows/iceoryx2-integration.yml'
+      - '.github/actions/build-python-adapter/**'
       - 'crates/wingfoil/src/adapters/iceoryx2/**'
       - 'crates/wingfoil/tests/iceoryx2_adapter.rs'
       - 'crates/wingfoil/tests/iceoryx2_integration.rs'
@@ -19,6 +20,7 @@ on:
     branches: [ "main" ]
     paths:
       - '.github/workflows/iceoryx2-integration.yml'
+      - '.github/actions/build-python-adapter/**'
       - 'crates/wingfoil/src/adapters/iceoryx2/**'
       - 'crates/wingfoil/tests/iceoryx2_adapter.rs'
       - 'crates/wingfoil/tests/iceoryx2_integration.rs'
@@ -107,25 +109,10 @@ jobs:
       # --- Python bindings (wingfoil-python) ---
       # Daemonless here too: nothing to start, the marker only keeps a live-clock
       # tier out of the default run.
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-          cache: "pip"
-          cache-dependency-path: crates/wingfoil-python/pyproject.toml
-
-      - name: Install patchelf
-        # maturin uses it to build the extension module on Linux.
-        run: sudo apt-get install -y patchelf
-
       - name: Build the Python bindings
-        working-directory: crates/wingfoil-python
-        # iceoryx2 is out of the wheel's default features (Linux/POSIX-only), so
-        # it is requested explicitly here.
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install maturin pytest
-          .venv/bin/maturin develop -F extension-module,iceoryx2
+        uses: ./.github/actions/build-python-adapter
+        with:
+          features: iceoryx2
 
       # As with aeron: `test_iceoryx2.py` skips itself when the module lacks the
       # surface, and an all-skipped run still exits 0 — so prove it is in.

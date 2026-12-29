@@ -21,9 +21,9 @@ other threads ──▶ ChannelSender / PooledSender / ExternalSource ── Ker
 ```
 
 One run, end to end: `GraphBuilder`/`Stream` wire ops into the `Builder`;
-`build()` computes edges and layers and yields a `Runner` holding a `Kernel`.
+`build()` computes edges and yields a `Runner` holding a `Kernel`.
 Each cycle, `Kernel::begin_cycle` advances engine time and names the due
-frontier; the sparse dispatch drains dirty nodes in `(layer, index)` order,
+frontier; the sparse dispatch drains dirty nodes in wiring order,
 each one crossing a single dyn boundary into the same monomorphized
 `Op::cycle` the compiled tier would inline; `Tick` results land in slots and
 propagate. Producers on other threads feed in through the channel layer,
@@ -51,7 +51,7 @@ waking the kernel; `feedback` re-enters at `time + 1` through a `TimeQueue`.
 | Type | What it is |
 |---|---|
 | `Builder` | The accumulator behind `GraphBuilder`: per node, the dyn-adapted cycle/lifecycle closures, the op's `Cfg`+`State`, its activation and edges, and a value slot. The engine owns everything the op does not. |
-| `Runner` | Executes the built graph. Sparse dirty-list dispatch: seed from busy-poll nodes plus `Kernel::due`, propagate the tick frontier through the active-downstream lists, drain in `(layer, index)` order — glitch-free, single-fire, cost proportional to nodes that fire. `!Send`, and knows whether it is re-runnable. |
+| `Runner` | Executes the built graph. Sparse dirty-list dispatch: seed from busy-poll nodes plus `Kernel::due`, propagate the tick frontier through the active-downstream lists, drain in wiring order (a runtime splice adjusts it) — glitch-free, single-fire, cost proportional to nodes that fire. `!Send`, and knows whether it is re-runnable. |
 | `Dispatch` | Which loop `run` uses: `Sparse` (default) or `FullSweep`, the `O(N)` reference oracle kept for tying the two out. |
 | `Handle<T>` / `AsHandle<T>` | A typed node index, stamped with its builder's id so a handle used against the wrong `Runner` asserts instead of reading the wrong slot. `AsHandle` unifies `Handle` and `Stream` (by value and by reference) for `Runner::value`. |
 | `SlotRef<T>` | The frozen access boundary to a value slot — ops only `borrow()`/`borrow_mut()`, never the concrete cell, so the store can become an arena later without touching capture sites. |
