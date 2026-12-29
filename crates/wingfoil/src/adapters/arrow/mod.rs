@@ -254,7 +254,8 @@
 //!
 //! - **A clock that steps back across a restart can still hide the gap**, where
 //!   the check above does not see it: the last run wrote to another partition,
-//!   or was killed and its last row is only a moment ahead. The second run's
+//!   was killed and its last row is only a moment ahead, or was closed ahead by
+//!   less than this run took to start. The second run's
 //!   segment then starts before the first one's last row, which is what two
 //!   overlapping recorders look like, and the two read as one stretch.
 //! - **A capture listed while its recorder is rolling to the next partition looks
@@ -342,7 +343,7 @@
 //! | What happened | What a replay does |
 //! |---|---|
 //! | a file with no marker is cut short, the last one included | reads to the cut, then `Stopped { clean: false }`; [`arrow_read`] only logs it |
-//! | a file that was closed is shorter, or longer, than it was | an error from every reader. Delete the marker to have what is left read as a recording cut off |
+//! | a file that was closed is shorter, or longer, than it was | an error from every reader that reads it (a [window](arrow_read_capture_window) that opens after its marker's end passes over it). Delete the marker to have what is left read as a recording cut off |
 //! | a file is gone from among others in its directory | `Stopped { clean: false }` for the gap: the numbers run from 1 with none left out, so one missing is known |
 //! | the file a recorder rolled on to is gone, or that whole partition | the same: a file's marker says if its recorder went on to another at that time |
 //!

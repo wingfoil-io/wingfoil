@@ -262,8 +262,9 @@ impl ArrowSegment {
 ///
 /// If the path cannot be read, holds no `.arrows` file, or holds one that is not
 /// an Arrow IPC stream, was not written with `segments` (which records nothing
-/// about when it ran: read it with [`arrow_read`](super::arrow_read)), or is not
-/// the size it was when it was closed.
+/// about when it ran: read it with [`arrow_read`](super::arrow_read)), is not
+/// the size it was when it was closed, or says it started after its marker says
+/// it was closed.
 pub fn arrow_segments(path: impl AsRef<Path>) -> Result<Vec<ArrowSegment>> {
     list_segments(path.as_ref(), &Window::ALL, true)
 }
@@ -299,9 +300,12 @@ fn list_segments(path: &Path, window: &Window, verify: bool) -> Result<Vec<Arrow
         }
     }
     for (file, e) in damaged {
-        // Its size aside: a marker that is whole still says when it ended.
-        let closed = marker_of(file);
-        let closed = closed.filter(|closed| window.opens_after(closed.end));
+        // Its size aside: a marker that is whole still says when it ended. Not
+        // one the file itself says is another's, having started after that.
+        let closed = marker_of(file).filter(|closed| {
+            window.opens_after(closed.end)
+                && !matches!(read_header(file, None, true), Ok(Some(h)) if h.start > closed.end)
+        });
         if closed.is_none() && !window.excludes(file, &segments) {
             return Err(e);
         }
@@ -912,9 +916,9 @@ mod tests {
         );
     }
 
-    /// A recorder still running beside this one has rows later than this run's
-    /// start, and they say nothing about the clock. A run that ended later than
-    /// this one starts does.
+    /// A recorder beside this one, running or stopped a moment ago, has rows
+    /// later than this run's start, and they say nothing about the clock. A
+    /// segment written later than it is now does.
     #[test]
     fn a_recorder_running_alongside_does_not_convict_the_clock() {
         use super::super::{ArrowSinkOps, ArrowWriteOptions};

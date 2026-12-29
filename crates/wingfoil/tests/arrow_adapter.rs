@@ -2316,6 +2316,22 @@ fn a_tap_misused_says_so() {
             "one tap, one sink",
         );
         assert!(second.contains("already has a sink"), "{second}");
+        // One whose sink could not be wired has none, and can be given one.
+        let retried = ArrowTap::<Quote>::new();
+        let clash = ArrowWriteOptions {
+            time_column: Some("px".to_owned()),
+            ..segmented()
+        };
+        let failed = retried.write_partitioned(&ticks, &dir, TimePartition::Hour, clash);
+        assert!(failed.is_err());
+        retried
+            .write_partitioned(
+                &ticks,
+                dir.join("retried"),
+                TimePartition::Hour,
+                segmented(),
+            )
+            .unwrap();
         let err = g
             .build()
             .run(
@@ -2775,6 +2791,30 @@ fn a_segment_under_another_segments_marker_is_an_error() {
     std::fs::copy(&segments[1].path, &segments[0].path).unwrap();
     let err = format!("{:#}", arrow_segments(&root).unwrap_err());
     assert!(err.contains("belongs to another file"), "{err}");
+}
+
+/// Nor does a marker that is another file's say when this one ended: a window
+/// that opens after that time may still have this file's rows in it.
+#[test]
+fn a_window_does_not_take_another_segments_marker_for_an_ending() {
+    let marker = |segment: &Path| {
+        let name = segment.file_name().unwrap().to_string_lossy();
+        segment.with_file_name(format!("_{name}.closed"))
+    };
+    // The second run's rows differ in number, and so its file in size, or not.
+    for extra in [0, 3] {
+        let root = tmp("foreign_marker");
+        for run in 1..=2u64 {
+            let rows: Vec<_> = (0..=extra * (run - 1))
+                .map(|i| q(OCT_2 + 100 * run + i, 1.0, run as i64))
+                .collect();
+            record_between(&root, OCT_2 + 100 * run, &rows, OCT_2 + 100 * run + 20);
+        }
+        let segments = arrow_segments(&root).unwrap();
+        std::fs::copy(marker(&segments[0].path), marker(&segments[1].path)).unwrap();
+        let from = NanoTime::new(OCT_2 + 150);
+        assert!(replay_window(&root, from.., from).is_err(), "extra {extra}");
+    }
 }
 
 /// Nor is it refused for a run that ended before it began, or for one that
