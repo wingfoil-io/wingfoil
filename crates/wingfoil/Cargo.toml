@@ -7,7 +7,9 @@ license = "Apache-2.0"
 homepage = "https://github.com/wingfoil-io/wingfoil/"
 repository = "https://github.com/wingfoil-io/wingfoil/"
 documentation = "https://docs.rs/wingfoil"
-keywords = ["graph", "stream", "dag", "hft", "trading"]
+# What someone types into a search box when they do not know the name. Five is
+# the registry maximum.
+keywords = ["trading", "hft", "backtesting", "stream-processing", "dataflow"]
 # crates.io browse categories — how people find a crate without knowing its
 # name. Five is the registry maximum.
 categories = [
