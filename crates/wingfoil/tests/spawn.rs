@@ -209,3 +209,65 @@ fn bounded_spawn_and_spawn_map_match_the_unbounded_result() {
     let p = period.as_nanos() as u64;
     assert_eq!(times, vec![0, p, 2 * p, 3 * p, 4 * p]);
 }
+
+/// Run `body` on a thread of its own and fail if it has not returned in ten
+/// seconds: what is being tested for is a run that never ends.
+fn within_ten_seconds<R: Send + 'static>(body: impl FnOnce() -> R + Send + 'static) -> R {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(body());
+    });
+    wait.recv_timeout(Duration::from_secs(10))
+        .expect("the run did not end")
+}
+
+/// A worker that panics sends nothing and closes nothing, and the source on the
+/// graph's side holds the channel open. The panic has to reach the graph as an
+/// error, or a backtest waits for ever and a live run carries on with a source
+/// that is gone.
+#[test]
+fn a_spawn_worker_that_panics_fails_the_run() {
+    for mode in [RunMode::HistoricalFrom(NanoTime::ZERO), RunMode::RealTime] {
+        let err = within_ten_seconds(move || {
+            let g = GraphBuilder::new();
+            let counts: Stream<Burst<u64>> = g.spawn(|wg| {
+                wg.ticker(Duration::from_millis(1)).count().map(|n: &u64| {
+                    assert!(*n < 3, "the worker gave up at {n}");
+                    *n
+                })
+            });
+            let _seen = counts.count();
+            g.build()
+                .run(mode, RunFor::Duration(Duration::from_millis(200)))
+                .expect_err("the worker panicked")
+        });
+        let text = format!("{err:#}");
+        assert!(text.contains("spawn: the worker panicked"), "{text}");
+        assert!(text.contains("the worker gave up at 3"), "{text}");
+    }
+}
+
+/// The same for `spawn_map`, whose worker sits between two channels.
+#[test]
+fn a_spawn_map_worker_that_panics_fails_the_run() {
+    for mode in [RunMode::HistoricalFrom(NanoTime::ZERO), RunMode::RealTime] {
+        let err = within_ten_seconds(move || {
+            let g = GraphBuilder::new();
+            let input = g.ticker(Duration::from_millis(1)).count();
+            let mapped: Stream<Burst<u64>> = input.spawn_map(|s: Stream<Burst<u64>>| {
+                s.map(|b: &Burst<u64>| {
+                    let sum = b.iter().sum::<u64>();
+                    assert!(sum < 3, "the worker gave up at {sum}");
+                    sum
+                })
+            });
+            let _seen = mapped.count();
+            g.build()
+                .run(mode, RunFor::Duration(Duration::from_millis(200)))
+                .expect_err("the worker panicked")
+        });
+        let text = format!("{err:#}");
+        assert!(text.contains("spawn_map: the worker panicked"), "{text}");
+        assert!(text.contains("the worker gave up at 3"), "{text}");
+    }
+}

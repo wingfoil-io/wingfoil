@@ -695,7 +695,7 @@ pub trait SourceOps {
     /// and sends each value back over the channel layer — timestamped, so a
     /// historical replay stays deterministic (one value per instant, grouped into
     /// the delivered burst). The worker thread is joined at teardown; a worker
-    /// error aborts this run.
+    /// error aborts this run, and so does a panic in the worker.
     ///
     /// wingfoil's ergonomic twin of legacy `producer()` — the thread-offload half of
     /// `graph_node`. It wraps the channel + `send_at` + `close` + join plumbing
@@ -745,6 +745,33 @@ impl<I> Drop for WorkerGuard<I> {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+/// What a panic said, for an error message.
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(message) = panic.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = panic.downcast_ref::<String>() {
+        message
+    } else {
+        "(no message)"
+    }
+}
+
+/// Run a worker thread's body, and hand a panic in it to `report` as an error.
+///
+/// A worker that panics closes nothing and sends nothing, and its channel stays
+/// open, because the source on the graph's side keeps a sender of its own. The
+/// graph would wait on it for ever in a backtest, and in real time run on
+/// without its source. Nothing the worker held is used again, so unwind safety
+/// is not in question.
+fn report_panic(what: &str, body: impl FnOnce(), report: impl FnOnce(anyhow::Error)) {
+    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        report(anyhow::anyhow!(
+            "{what}: the worker panicked: {}",
+            panic_message(&*panic)
+        ));
     }
 }
 
@@ -925,8 +952,12 @@ impl SourceOps for GraphBuilder {
                 let build = build.borrow_mut().take().expect(
                     "invariant: spawn worker built once per run (backing channel is single-run)",
                 );
+                let on_panic = sender.clone();
                 let worker = std::thread::spawn(move || {
-                    run_worker_source(build, sender, run_mode, run_for);
+                    let run = || run_worker_source(build, sender, run_mode, run_for);
+                    report_panic("spawn", run, |e| {
+                        on_panic.send_error(e);
+                    });
                 });
                 Ok(StopHandle::new(JoinOnDrop(Some(worker))))
             })
@@ -2191,6 +2222,7 @@ pub trait StreamOps<T>: Sized {
     /// expected to produce a result per input instant (a filtering/delaying
     /// sub-graph desynchronises the lock-step); bound the run by duration (not a
     /// raw cycle count) for exact historical parity — see `docs/planning/port-plan.md`.
+    /// A worker that fails or panics aborts this run.
     fn spawn_map<O, F>(&self, build: F) -> Stream<Burst<O>>
     where
         T: Clone + Default + Send + 'static,
@@ -2461,9 +2493,13 @@ impl<T: 'static> StreamOps<T> for Stream<T> {
                     .expect("invariant: spawn_map worker built once per run (single-run channels)");
                 let (back_tx, back_rx) = std::sync::mpsc::channel::<ChannelSender<T>>();
                 let to_main = to_main.clone();
+                let on_panic = to_main.clone();
                 let worker = std::thread::spawn(move || {
                     // `buffer` bounds the graph→worker direction too.
-                    run_worker_map(build, to_main, back_tx, buffer, run_mode, run_for);
+                    let run = || run_worker_map(build, to_main, back_tx, buffer, run_mode, run_for);
+                    report_panic("spawn_map", run, |e| {
+                        on_panic.send_error(e);
+                    });
                 });
                 let sender_in = back_rx
                     .recv()
