@@ -369,7 +369,7 @@ fn check_unclosed(file: &Path, target: &Path, bits: Vec<u64>, original: Vec<Row>
     let trials = bits.len();
     let outcomes = flip(file, target, bits, original, how);
     println!("{trials} trials, {outcomes:?}");
-    assert_eq!(outcomes.altered, []);
+    assert_eq!(outcomes.altered, Vec::<u64>::new());
     assert!(
         outcomes.short.iter().all(|bit| last.contains(bit)),
         "{last:?}: {outcomes:?}"

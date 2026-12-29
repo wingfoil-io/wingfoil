@@ -353,7 +353,7 @@ impl Messages {
 
         // The head's checksum, and the body's, to be compared further down.
         let sums = if self.verify {
-            self.sums(&frame, &flatbuffer, &message).map_err(&damaged)?
+            self.sums(&frame, &flatbuffer, &message).map_err(damaged)?
         } else {
             None
         };
@@ -387,7 +387,7 @@ impl Messages {
             _ => None,
         };
         if let Some(batch) = batch {
-            check_batch(&batch, &body).map_err(&damaged)?;
+            check_batch(&batch, &body).map_err(damaged)?;
         }
         Ok(Message {
             start,
