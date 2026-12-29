@@ -235,37 +235,6 @@ pub fn parse_core_list(raw: &str) -> ParsedCoreList {
     out
 }
 
-/// Pin the calling thread to the given set of CPU cores. No-op on
-/// non-Linux. Empty `cores` is a no-op. Errors if any core is `>=
-/// CPU_SETSIZE` (libc's `CPU_SET` is UB on out-of-range indices).
-#[cfg(target_os = "linux")]
-pub fn pin_current(cores: &[usize]) -> anyhow::Result<()> {
-    if cores.is_empty() {
-        return Ok(());
-    }
-    let max = libc::CPU_SETSIZE as usize;
-    if let Some(&bad) = cores.iter().find(|&&c| c >= max) {
-        anyhow::bail!("core {bad} is out of range (CPU_SETSIZE = {max})");
-    }
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for &c in cores {
-            libc::CPU_SET(c, &mut set);
-        }
-        let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn pin_current(_cores: &[usize]) -> anyhow::Result<()> {
-    Ok(())
-}
-
 /// Read a comma-separated core list from `name` (e.g. `WINGFOIL_PIN_GRAPH=2`
 /// or `=2,3`) and pin the calling thread. Logs the outcome; never panics.
 ///
@@ -289,7 +258,11 @@ pub fn pin_current_from_env(name: &str) {
         log::warn!("{name}={raw:?} parsed as empty core list; not pinning");
         return;
     }
-    match pin_current(&parsed.cores) {
+    if !cfg!(target_os = "linux") {
+        log::info!("{name} ignored on this platform");
+        return;
+    }
+    match wingfoil::runtime::pin_current_thread(&parsed.cores) {
         Ok(()) => log::info!(
             "pinned current thread to cores {:?} (via {name})",
             parsed.cores,
@@ -352,23 +325,5 @@ mod tests {
         let p = parse_core_list("");
         assert!(p.cores.is_empty());
         assert!(p.bad_tokens.is_empty());
-    }
-
-    #[test]
-    fn pin_current_empty_is_noop() {
-        // Must succeed regardless of platform — empty input never touches
-        // the kernel.
-        assert!(pin_current(&[]).is_ok());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn pin_current_rejects_out_of_range_core() {
-        let huge = libc::CPU_SETSIZE as usize;
-        let err = pin_current(&[huge]).unwrap_err();
-        assert!(
-            err.to_string().contains("out of range"),
-            "unexpected error: {err}",
-        );
     }
 }
