@@ -3537,7 +3537,17 @@ fn node_lifecycle(def: &NitroDef, target: Target, idx: usize, hook: &str) -> Tok
             if let ::core::result::Result::Err(__e) =
                 ::wingfoil::anyhow::Context::context(#call, #label)
             {
-                __first_err.get_or_insert(__e);
+                // The run returns its first error; one that is not is logged,
+                // as the interpreted runner does.
+                match __first_err {
+                    ::core::option::Option::None => {
+                        __first_err = ::core::option::Option::Some(__e);
+                    }
+                    ::core::option::Option::Some(_) => ::wingfoil::log::error!(
+                        "as a run that had already failed wound down: {:#}",
+                        __e
+                    ),
+                }
             }
         }
     }

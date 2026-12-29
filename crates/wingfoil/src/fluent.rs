@@ -695,7 +695,8 @@ pub trait SourceOps {
     /// and sends each value back over the channel layer — timestamped, so a
     /// historical replay stays deterministic (one value per instant, grouped into
     /// the delivered burst). The worker thread is joined at teardown; a worker
-    /// error aborts this run, and so does a panic in the worker.
+    /// error aborts this run, and so does a panic in the worker, if it comes
+    /// while this run is still reading from it.
     ///
     /// wingfoil's ergonomic twin of legacy `producer()` — the thread-offload half of
     /// `graph_node`. It wraps the channel + `send_at` + `close` + join plumbing
@@ -718,10 +719,15 @@ pub trait SourceOps {
 /// Joins a [`SourceOps::spawn`] worker thread when the run tears down — held only
 /// for its `Drop` by a [`StopHandle`]. The `spawn` worker is a self-bounded
 /// producer (it ends at its inherited run bound), so a plain join suffices.
-struct JoinOnDrop(Option<std::thread::JoinHandle<()>>);
+struct JoinOnDrop(Option<std::thread::JoinHandle<()>>, Stopping);
+
+/// Set as a run's teardown is about to join a worker: the graph has stopped
+/// reading, so a worker with a panic to report must not wait on a full buffer.
+type Stopping = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 impl Drop for JoinOnDrop {
     fn drop(&mut self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
         if let Some(h) = self.0.take() {
             let _ = h.join();
         }
@@ -735,10 +741,13 @@ impl Drop for JoinOnDrop {
 struct WorkerGuard<I> {
     input: Rc<RefCell<Option<ChannelSender<I>>>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    stopping: Stopping,
 }
 
 impl<I> Drop for WorkerGuard<I> {
     fn drop(&mut self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(s) = self.input.borrow().as_ref() {
             s.close();
         }
@@ -953,13 +962,15 @@ impl SourceOps for GraphBuilder {
                     "invariant: spawn worker built once per run (backing channel is single-run)",
                 );
                 let on_panic = sender.clone();
+                let stopping = Stopping::default();
+                let give_up = stopping.clone();
                 let worker = std::thread::spawn(move || {
                     let run = || run_worker_source(build, sender, run_mode, run_for);
                     report_panic("spawn", run, |e| {
-                        on_panic.send_error(e);
+                        on_panic.send_error_unless(e, &give_up);
                     });
                 });
-                Ok(StopHandle::new(JoinOnDrop(Some(worker))))
+                Ok(StopHandle::new(JoinOnDrop(Some(worker), stopping)))
             })
         });
         self.wrap(handle)
@@ -2222,7 +2233,8 @@ pub trait StreamOps<T>: Sized {
     /// expected to produce a result per input instant (a filtering/delaying
     /// sub-graph desynchronises the lock-step); bound the run by duration (not a
     /// raw cycle count) for exact historical parity — see `docs/planning/port-plan.md`.
-    /// A worker that fails or panics aborts this run.
+    /// A worker that fails or panics while this run is still reading from it
+    /// aborts the run.
     fn spawn_map<O, F>(&self, build: F) -> Stream<Burst<O>>
     where
         T: Clone + Default + Send + 'static,
@@ -2494,11 +2506,13 @@ impl<T: 'static> StreamOps<T> for Stream<T> {
                 let (back_tx, back_rx) = std::sync::mpsc::channel::<ChannelSender<T>>();
                 let to_main = to_main.clone();
                 let on_panic = to_main.clone();
+                let stopping = Stopping::default();
+                let give_up = stopping.clone();
                 let worker = std::thread::spawn(move || {
                     // `buffer` bounds the graph→worker direction too.
                     let run = || run_worker_map(build, to_main, back_tx, buffer, run_mode, run_for);
                     report_panic("spawn_map", run, |e| {
-                        on_panic.send_error(e);
+                        on_panic.send_error_unless(e, &give_up);
                     });
                 });
                 let sender_in = back_rx
@@ -2508,6 +2522,7 @@ impl<T: 'static> StreamOps<T> for Stream<T> {
                 Ok(StopHandle::new(WorkerGuard {
                     input: to_worker.clone(),
                     worker: Some(worker),
+                    stopping,
                 }))
             },
         );

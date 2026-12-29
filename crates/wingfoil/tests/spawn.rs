@@ -243,7 +243,7 @@ fn a_spawn_worker_that_panics_fails_the_run() {
         });
         let text = format!("{err:#}");
         assert!(text.contains("spawn: the worker panicked"), "{text}");
-        assert!(text.contains("the worker gave up at 3"), "{text}");
+        assert!(text.contains("the worker gave up at"), "{text}");
     }
 }
 
@@ -268,6 +268,39 @@ fn a_spawn_map_worker_that_panics_fails_the_run() {
         });
         let text = format!("{err:#}");
         assert!(text.contains("spawn_map: the worker panicked"), "{text}");
-        assert!(text.contains("the worker gave up at 3"), "{text}");
+        // In real time the ticks reach the worker in bursts of any size.
+        assert!(text.contains("the worker gave up at"), "{text}");
+    }
+}
+
+/// A worker with a panic to report, a buffer that is full, and a driving run
+/// that has failed and stopped reading: the report must not wait for room that
+/// will never come, because teardown is waiting for the worker.
+#[test]
+fn a_panic_report_does_not_hold_up_a_run_that_has_stopped_reading() {
+    for mode in [RunMode::HistoricalFrom(NanoTime::ZERO), RunMode::RealTime] {
+        let err = within_ten_seconds(move || {
+            let g = GraphBuilder::new();
+            let counts: Stream<Burst<u64>> = g.spawn_bounded(Some(1), |wg| {
+                wg.ticker(Duration::from_millis(1)).count().map(|n: &u64| {
+                    // The driver takes the first value and fails. The second
+                    // fills the buffer behind it, and the third never gets as
+                    // far as being sent.
+                    if *n == 3 {
+                        std::thread::sleep(Duration::from_millis(50));
+                        panic!("the worker gave up");
+                    }
+                    *n
+                })
+            });
+            let _failing = counts.try_map(|_: &Burst<u64>| -> anyhow::Result<u64> {
+                anyhow::bail!("the driver failed")
+            });
+            g.build()
+                .run(mode, RunFor::Forever)
+                .expect_err("the driver failed")
+        });
+        let text = format!("{err:#}");
+        assert!(text.contains("the driver failed"), "{text}");
     }
 }

@@ -153,6 +153,33 @@ impl<T> ChannelSender<T> {
         self.deliver(Message::Error(Arc::new(error)))
     }
 
+    /// [`send_error`](Self::send_error) that does not wait on a full buffer
+    /// once `give_up` is set: for a report made as the receiving run may be
+    /// winding down, having stopped reading, with whoever sets `give_up` about
+    /// to wait on this thread. Returns whether the error was delivered.
+    pub(crate) fn send_error_unless(
+        &self,
+        error: anyhow::Error,
+        give_up: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        use std::sync::mpsc::TrySendError;
+        let Tx::Bounded(tx) = &self.tx else {
+            return self.send_error(error);
+        };
+        let mut message = Message::Error(Arc::new(error));
+        loop {
+            match tx.try_send(message) {
+                Ok(()) => return self.waker.wake(self.index),
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(back)) => message = back,
+            }
+            if give_up.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// A progress marker with no value.
     pub fn checkpoint(&self, time: NanoTime) -> bool {
         self.deliver(Message::Checkpoint(time))

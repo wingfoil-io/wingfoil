@@ -29,38 +29,71 @@ impl log::Log for Capture {
     fn flush(&self) {}
 }
 
+wingfoil::nitro! {
+    fn two_sinks_fail_late(g: &GraphBuilder) -> Stream<u64> {
+        let count = g.ticker(Duration::from_nanos(10)).count();
+        let checked = count.try_map(|n: &u64| {
+            anyhow::ensure!(*n != 2, "the cycle failed");
+            Ok(*n)
+        });
+        let a = count.finally(|_: &u64| anyhow::bail!("sink a could not write its last rows"));
+        let b = count.finally(|_: &u64| anyhow::bail!("sink b could not write its last rows"));
+        checked
+    }
+}
+
+/// What was logged since the last call.
+fn logged() -> Vec<String> {
+    std::mem::take(&mut *LOGGED.lock().expect("log mutex poisoned"))
+}
+
+/// One test, so that one thing at a time writes to the log.
 #[test]
 fn an_error_as_a_failed_run_winds_down_is_logged() {
     log::set_logger(&Capture).expect("the only logger in this process");
     log::set_max_level(log::LevelFilter::Error);
+    let historical = RunMode::HistoricalFrom(NanoTime::ZERO);
 
-    let run = |fail_cycle: bool| {
-        let g = GraphBuilder::new();
-        let ticks = g.ticker(Duration::from_nanos(10)).count();
-        let _failing = ticks.try_map(move |n: &u64| {
-            anyhow::ensure!(!(fail_cycle && *n == 2), "the cycle failed");
-            Ok(*n)
-        });
-        let _sink = ticks.finally(|_| anyhow::bail!("the sink could not write its last rows"));
-        g.build()
-            .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(3))
-            .expect_err("it fails either way")
+    // On its own a late error is the run's, and there is nothing to log.
+    let g = GraphBuilder::new();
+    let ticks = g.ticker(Duration::from_nanos(10)).count();
+    let _sink = ticks.finally(|_| anyhow::bail!("the sink could not write its last rows"));
+    let err = g
+        .build()
+        .run(historical, RunFor::Cycles(3))
+        .expect_err("the sink failed");
+    assert!(format!("{err:#}").contains("could not write its last rows"));
+    assert_eq!(logged(), Vec::<String>::new());
+
+    // Behind a cycle that failed, neither sink's error is the one returned,
+    // and both are logged: by the interpreted runner, by a compiled graph and
+    // by one nested in an interpreted graph.
+    let interpreted = || {
+        let (mut runner, _out) = two_sinks_fail_late::interpreted();
+        runner.run(historical, RunFor::Cycles(3))
     };
-
-    // On its own the late error is the run's, and there is nothing to log.
-    let err = format!("{:#}", run(false));
-    assert!(err.contains("could not write its last rows"), "{err}");
-    assert!(LOGGED.lock().unwrap().is_empty());
-
-    // Behind another it is not returned, and is logged.
-    let err = format!("{:#}", run(true));
-    assert!(err.contains("the cycle failed"), "{err}");
-    assert!(!err.contains("could not write"), "{err}");
-    let logged = LOGGED.lock().unwrap();
-    assert_eq!(logged.len(), 1, "{logged:?}");
-    assert!(
-        logged[0].contains("could not write its last rows"),
-        "{logged:?}"
-    );
-    assert!(logged[0].contains("already failed"), "{logged:?}");
+    let compiled = || two_sinks_fail_late::compiled(historical, RunFor::Cycles(3)).map(|_| ());
+    let nested = || {
+        let g = GraphBuilder::new();
+        let _island = two_sinks_fail_late::nested(&g);
+        g.build().run(historical, RunFor::Cycles(3))
+    };
+    let tiers: [(&str, &dyn Fn() -> anyhow::Result<()>); 3] = [
+        ("interpreted", &interpreted),
+        ("compiled", &compiled),
+        ("nested", &nested),
+    ];
+    for (tier, run) in tiers {
+        let err = format!("{:#}", run().expect_err("the cycle failed"));
+        assert!(err.contains("the cycle failed"), "{tier}: {err}");
+        assert!(!err.contains("could not write"), "{tier}: {err}");
+        let logged = logged();
+        assert_eq!(logged.len(), 2, "{tier}: {logged:?}");
+        // An island logs its second error itself and hands its first to the
+        // graph around it, so the order is not the same in every tier.
+        for sink in ["sink a", "sink b"] {
+            let said = |line: &&String| line.contains(sink) && line.contains("already failed");
+            assert_eq!(logged.iter().filter(said).count(), 1, "{tier}: {logged:?}");
+        }
+    }
 }
