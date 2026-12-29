@@ -2887,6 +2887,14 @@ pub struct Runner {
     async_rt: AsyncRuntimeSlot,
 }
 
+/// Keep `e` as the run's error if it is the first, and log it if it is not.
+fn keep_or_log(first_err: &mut Option<anyhow::Error>, e: anyhow::Error) {
+    match first_err {
+        None => *first_err = Some(e),
+        Some(_) => log::error!("as a run that had already failed wound down: {e:#}"),
+    }
+}
+
 impl Runner {
     /// The built topology, as data — see [`introspect`](crate::introspect).
     ///
@@ -3082,6 +3090,10 @@ impl Runner {
     /// (legacy parity), so the [`removed`](Runner::removed) tombstone skips it
     /// here — no double call. `removed` is all-false on a static run, so the
     /// skip costs a bounds-checked bool read and changes nothing for `run`.
+    /// Every node's `stop`, then every node's `teardown`, whatever came before.
+    /// The run returns one error, the first. One from here that is not the
+    /// first is logged: a sink that could not write what it was holding as a
+    /// failed run wound down has lost data, and nothing else would say so.
     fn stop_and_teardown(&mut self, kernel: &mut Kernel, first_err: &mut Option<anyhow::Error>) {
         {
             apply_nodes_span!("stop");
@@ -3091,7 +3103,7 @@ impl Runner {
                 }
                 if let Err(e) = (self.nodes[i].stop)(kernel) {
                     let e = e.context(format!("node {i} ({}) stop", self.nodes[i].label));
-                    first_err.get_or_insert(e);
+                    keep_or_log(first_err, e);
                 }
             }
         }
@@ -3103,7 +3115,7 @@ impl Runner {
                 }
                 if let Err(e) = (self.nodes[i].teardown)(kernel) {
                     let e = e.context(format!("node {i} ({}) teardown", self.nodes[i].label));
-                    first_err.get_or_insert(e);
+                    keep_or_log(first_err, e);
                 }
             }
         }

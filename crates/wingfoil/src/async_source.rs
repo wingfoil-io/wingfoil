@@ -53,7 +53,6 @@
 //! }, Some(64))?;
 //! ```
 
-use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -345,16 +344,7 @@ where
     Ok(validated)
 }
 
-/// What a panic said, for an error message.
-pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
-    if let Some(message) = panic.downcast_ref::<&str>() {
-        message
-    } else if let Some(message) = panic.downcast_ref::<String>() {
-        message
-    } else {
-        "(no message)"
-    }
-}
+pub(crate) use crate::fluent::panic_message;
 
 /// Aborts a deferred [`produce_async`] producer task when the run tears down (the
 /// [`StopHandle`] held by `source_at_start` drops). A finished historical producer
