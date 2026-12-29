@@ -26,6 +26,7 @@ adapters/
                         #   (written by `head`, checked by `Messages::next`)
   arrow/capture.rs      # segments: start/closed records, arrow_segments,
                         #   arrow_read_capture, CaptureItem
+  arrow/tap.rs          # ArrowTap: rows pushed from inside a cycle
   arrow/CLAUDE.md       # this file
 ```
 
@@ -54,6 +55,7 @@ lz4 is not offered (add `arrow-ipc/lz4` and a variant when someone needs it).
 | `ArrowSinkOps::arrow_write_with_options(path, ArrowWriteOptions)` | sink trait (required) | |
 | `ArrowSinkOps::arrow_write_partitioned(root, TimePartition)` | sink trait (provided) | |
 | `ArrowSinkOps::arrow_write_partitioned_with_options(root, TimePartition, ArrowWriteOptions)` | sink trait (required) | |
+| `ArrowTap<T>` | handle | `push(time, row)?` from any node; `write(&after, path, options)` / `write_partitioned(&after, root, partition, options)` wires its one sink |
 | `ArrowWriteOptions` | options | `batch_size` 1024, `flush_every_tick` false, `flush_interval` `Some(1s)`, `time_column` `Some("time")`, `file_name` `data.arrows`, `compression` `Uncompressed`, `segments` false |
 | `ArrowCompression` | enum | `Uncompressed`, and `Zstd` under `arrow-zstd` |
 | `TimePartition` | enum | `Year` / `Month` / `Day` / `Hour`, UTC, defined in `columnar.rs` and re-exported |
@@ -67,6 +69,19 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   where pending rows are written and the end-of-stream marker appended.
   `aborted_run_leaves_a_readable_file` and
   `sink_without_per_tick_flush_writes_at_teardown` fail if it is removed.
+- **A tap's rows are drained in `stop`, not only per tick** (`BatchSink::drain`).
+  A failed cycle never reaches the sink node, so the `stop` hook is the only
+  place its rows can still be written; the rows carry their own times, so when
+  they are taken does not matter to the file. It has to be `stop`, which has a
+  `Ctx`, and the drain has to come before the segment is closed. A row that
+  fails there costs itself and the marker, not the rows after it. Pinned by
+  `a_tap_captures_the_cycle_that_ended_the_run` (both run modes),
+  `the_rows_of_a_failed_cycle_go_in_their_own_partition`,
+  `a_tapped_row_that_cannot_be_written_is_not_passed_over` and, for the rest of
+  a run, `a_tap_writes_what_a_stream_does` (the same bytes).
+- **An aborted run still closes its segment**, so it reads as
+  `Stopped { clean: true }`: `clean` says the time of the stop is known, not
+  that the run succeeded. The engine tells an op's `stop` nothing about why.
 - **Every batch is flushed to the OS on write** (`IpcFile::write`), not
   `fsync`ed. By default that is once per full `batch_size`, once the oldest
   pending row is `flush_interval` old, per partition switch, and at teardown;

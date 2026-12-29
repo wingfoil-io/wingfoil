@@ -53,6 +53,9 @@
 //!   [`arrow_write`](ArrowSinkOps::arrow_write) writes one file;
 //!   [`arrow_write_partitioned`](ArrowSinkOps::arrow_write_partitioned) writes a
 //!   Hive-partitioned tree (granularity [`TimePartition`]).
+//! - **Tap** — [`ArrowTap`]: the same sink over rows pushed from inside cycles
+//!   rather than carried by a stream, for a capture that must hold the
+//!   [cycle that failed](self#the-cycle-that-ended-the-run).
 //!
 //! # Historical replay (the burst model)
 //!
@@ -149,6 +152,21 @@
 //! Every I/O or serialization error aborts the run with `arrow_write` and path
 //! context.
 //!
+//! ## The cycle that ended the run
+//!
+//! When a node fails, the nodes after it do not run, so a sink fed by a stream
+//! never sees the rows of that cycle. They are often the ones wanted: the
+//! message that did not parse is why there is a capture to look at. Nor can they
+//! be added afterwards as a run of their own. In real time a segment ends when
+//! its recorder stopped, which is later than the cycle that failed, so the rows
+//! would overlap it.
+//!
+//! [`ArrowTap`] is for that. Nodes push rows into it as they see them, and its
+//! sink, wired last, takes them each cycle and once more as the run stops, which
+//! happens after a failure too. The last cycle's rows go where the others went,
+//! in order, at that cycle's engine time. They wait and are written as any other
+//! row; what is different is only that a failed cycle does not lose them.
+//!
 //! # Surviving a restart
 //!
 //! By default a sink **truncates** the file it opens, which is right for the
@@ -195,8 +213,12 @@
 //! finished, **when it stopped** (in a small marker beside it,
 //! `_data.000001.arrows.closed`, renamed into place whole). A segment without a
 //! marker was cut off: its recorder was running at the last row and for some
-//! unknown time after. A failed write leaves no marker either. A run aborted by
-//! something else does, because the sink still shut down in order.
+//! unknown time after. A failed write leaves no marker either.
+//!
+//! A run aborted by something else does leave one, because the sink still shut
+//! down in order, and reads as a clean stop. `clean` is about whether the time of
+//! the stop is known, not why it came. To have the reason in the capture, push it
+//! as a row of its own through an [`ArrowTap`] before returning the error.
 //!
 //! - [`arrow_segments`] lists a capture's segments with those times.
 //! - [`arrow_read_capture`] replays the capture with the recorder's starts and
@@ -325,6 +347,7 @@
 mod capture;
 pub(crate) mod columnar;
 mod message;
+mod tap;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -352,6 +375,7 @@ pub use capture::{ArrowSegment, CaptureItem, arrow_read_capture, arrow_segments}
 pub use columnar::TimePartition;
 use columnar::{BatchFileWriter, SinkConfig, SinkTarget};
 use message::{Content, Digest, Message, Messages, Stop};
+pub use tap::ArrowTap;
 
 /// The file extension [`arrow_read`] looks for in a directory, and the one the
 /// partitioned sink's default [`file_name`](ArrowWriteOptions::file_name)

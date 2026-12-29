@@ -780,7 +780,7 @@ rather than to the graph. Prove the teardown path with a test that **fails** whe
 `finally` body is stubbed out (an aborted run whose rows were still buffered).
 `adapters::arrow` (`arrow/columnar.rs`'s `wire_batch_sink`) is the reference.
 
-**A file sink someone will leave running needs four answers.** `arrow`'s
+**A file sink someone will leave running needs five answers.** `arrow`'s
 `segments` is the worked case; settle them before the first capture is taken,
 because none can be added to a file afterwards.
 
@@ -804,6 +804,12 @@ because none can be added to a file afterwards.
    an `#[ignore]`d test as the child process
    (`a_killed_recorder_loses_nothing`), which needs no helper binary and works
    under nextest.
+5. *Does it hold the cycle that ended the run?* Not if its rows only arrive on a
+   stream: a node that fails stops the cycle before the sink. Take what is left
+   in the `stop` hook, from a buffer the nodes push into (`ArrowTap`), with each
+   row carrying its own engine time. Test it in **both** run modes: a segment's
+   end is the last cycle in a backtest and the wall clock in real time, so rows
+   written after the run can look right in the first and overlap in the second.
 
 **A second format on an existing core reuses it; it does not copy it.**
 `parquet` is built on `arrow`'s columnar core: the core module is

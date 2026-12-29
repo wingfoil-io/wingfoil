@@ -269,7 +269,8 @@ pub enum CaptureItem<T> {
     Row(T),
     /// No recorder is known to be running from here.
     Stopped {
-        /// `true`: the recorder shut down and this is when. `false`: it was
+        /// `true`: the recorder shut down and this is when, whether its run
+        /// finished or failed. `false`: it was
         /// killed (or is still writing), and this is its last row; it went on
         /// for an unknown time without recording another.
         clean: bool,

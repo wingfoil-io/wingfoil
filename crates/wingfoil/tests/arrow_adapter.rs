@@ -26,7 +26,7 @@ use arrow_schema::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use serde::{Deserialize, Serialize};
 use serde_arrow::schema::{SchemaLike, TracingOptions};
 use wingfoil::adapters::arrow::{
-    ArrowCompression, ArrowReadOptions, ArrowSinkOps, ArrowWriteOptions, CaptureItem,
+    ArrowCompression, ArrowReadOptions, ArrowSinkOps, ArrowTap, ArrowWriteOptions, CaptureItem,
     TimePartition, arrow_read, arrow_read_capture, arrow_read_with_options, arrow_segments,
 };
 use wingfoil::prelude::*;
@@ -2011,6 +2011,334 @@ fn a_quiet_realtime_recorder_is_covered_to_its_end() {
     let closed = segment.closed.expect("a clean stop");
     assert!(before <= segment.start && closed <= after, "{segment:?}");
     assert!(closed >= segment.start + ran, "{segment:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A tap: the rows of the cycle that ends the run
+// ---------------------------------------------------------------------------
+
+/// Batched, the default, so what teardown writes is told from what a tick did.
+fn segmented_batches() -> ArrowWriteOptions {
+    ArrowWriteOptions {
+        segments: true,
+        ..Default::default()
+    }
+}
+
+/// Every cycle, one node taps a row and a second taps another and, on tick
+/// `fails_on`, returns an error; with `quietly`, it fails before either row of
+/// that cycle is tapped. The tap's sink is wired last. Returns the capture's
+/// directory, the rows tapped, and the time of the cycle that failed.
+fn fail_while_tapping(mode: RunMode, fails_on: u64, quietly: bool) -> (PathBuf, Ticks, NanoTime) {
+    let dir = tmp("tapped");
+    let g = GraphBuilder::new();
+    let tap = ArrowTap::new();
+    let pushed: Rc<RefCell<Ticks>> = Rc::default();
+    let failed_at = Rc::new(RefCell::new(NanoTime::ZERO));
+
+    let ticks = g.ticker(Duration::from_millis(2)).count();
+    let (first, log, at) = (tap.clone(), pushed.clone(), failed_at.clone());
+    let one = ticks.with_time().try_map(move |&(time, n)| {
+        if n == fails_on {
+            *at.borrow_mut() = time;
+            anyhow::ensure!(!quietly, "nothing tapped on tick {n}");
+        }
+        let row = q(u64::from(time), 0.5, n as i64);
+        first.push(time, row.clone())?;
+        log.borrow_mut().push((time, vec![row]));
+        Ok((time, n))
+    });
+    let (second, log) = (tap.clone(), pushed.clone());
+    let _two = one.for_each(move |&(time, n)| {
+        let row = q(u64::from(time), 1.5, n as i64);
+        second.push(time, row.clone())?;
+        log.borrow_mut().last_mut().unwrap().1.push(row);
+        anyhow::ensure!(n != fails_on, "tick {n} does not parse");
+        Ok(())
+    });
+    let _sink = tap
+        .write(&ticks, dir.join("feed.arrows"), segmented_batches())
+        .unwrap();
+
+    let err = g.build().run(mode, RunFor::Cycles(10)).unwrap_err();
+    let want = if quietly {
+        "nothing tapped"
+    } else {
+        "does not parse"
+    };
+    assert!(format!("{err:#}").contains(want), "{err:#}");
+    let failed_at = *failed_at.borrow();
+    (dir, pushed.take(), failed_at)
+}
+
+/// The rows of `ticks`, as `arrow_read_capture` gives them.
+fn capture_rows(ticks: CaptureTicks<Quote>) -> Ticks {
+    ticks
+        .into_iter()
+        .map(|(t, items)| {
+            (
+                t,
+                items.iter().filter_map(CaptureItem::row).cloned().collect(),
+            )
+        })
+        .filter(|(_, rows): &(NanoTime, Vec<Quote>)| !rows.is_empty())
+        .collect()
+}
+
+/// The rows of the cycle that failed are in the capture, last, at their own
+/// time, in the segment of the run they belong to, in both run modes. A failure
+/// on the first cycle is no different, and nor is one that tapped nothing.
+#[test]
+fn a_tap_captures_the_cycle_that_ended_the_run() {
+    for mode in [RunMode::RealTime, RunMode::HistoricalFrom(NanoTime::ZERO)] {
+        for (fails_on, quietly) in [(3, false), (1, false), (3, true), (1, true)] {
+            let case = format!("{mode:?} tick {fails_on} quietly {quietly}");
+            let (dir, pushed, failed_at) = fail_while_tapping(mode, fails_on, quietly);
+            assert_eq!(pushed.len() as u64, fails_on - u64::from(quietly), "{case}");
+            if !quietly {
+                assert_eq!(pushed.last().unwrap().0, failed_at, "{case}");
+            }
+
+            assert_eq!(arrows_in(&dir), ["feed.000001.arrows"], "{case}");
+            let segment = arrow_segments(&dir).unwrap().remove(0);
+            assert_eq!(segment.last_row, pushed.last().map(|(t, _)| *t), "{case}");
+            // Shut down in order, so it says when: not before the failed cycle.
+            let closed = segment.closed.expect("the sink lost nothing");
+            match mode {
+                RunMode::RealTime => assert!(closed >= failed_at, "{case}"),
+                RunMode::HistoricalFrom(_) => assert_eq!(closed, failed_at, "{case}"),
+            }
+
+            let replayed = replay_capture::<Quote>(&dir);
+            assert_eq!(
+                (replayed.first().unwrap().0, &replayed.first().unwrap().1[0]),
+                (segment.start, &CaptureItem::Started),
+                "{case}"
+            );
+            assert_eq!(
+                (
+                    replayed.last().unwrap().0,
+                    replayed.last().unwrap().1.last()
+                ),
+                (closed, Some(&CaptureItem::Stopped { clean: true })),
+                "{case}"
+            );
+            assert_eq!(capture_rows(replayed), pushed, "{case}");
+        }
+    }
+}
+
+/// On a run that nothing fails, a tap's sink writes the file a stream's does,
+/// byte for byte: the same batches, cut at the same places.
+#[test]
+fn a_tap_writes_what_a_stream_does() {
+    for options in [
+        segmented_batches(),
+        segmented(),
+        per_tick(),
+        ArrowWriteOptions {
+            batch_size: 3,
+            flush_interval: Some(Duration::from_nanos(25)),
+            ..Default::default()
+        },
+    ] {
+        let (tapped, streamed) = (tmp("by_tap"), tmp("by_stream"));
+        let g = GraphBuilder::new();
+        let ticks = g.ticker(Duration::from_nanos(10)).count();
+        let tap = ArrowTap::new();
+        let pushed = tap.clone();
+        let rows = ticks.with_time().try_map(move |&(time, n)| {
+            // None, one, two, none, ..
+            let rows: Burst<Quote> = (0..n % 3).map(|i| q(n, i as f64, 1)).collect();
+            for row in rows.iter() {
+                pushed.push(time, row.clone())?;
+            }
+            Ok(rows)
+        });
+        let _by_stream = rows
+            .arrow_write_partitioned_with_options(&streamed, TimePartition::Hour, options.clone())
+            .unwrap();
+        let _by_tap = tap
+            .write_partitioned(&ticks, &tapped, TimePartition::Hour, options)
+            .unwrap();
+        g.build()
+            .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(20))
+            .unwrap();
+        assert_eq!(tree(&tapped), tree(&streamed));
+        for file in tree(&tapped) {
+            assert!(
+                std::fs::read(tapped.join(&file)).unwrap()
+                    == std::fs::read(streamed.join(&file)).unwrap(),
+                "{file} differs"
+            );
+        }
+    }
+}
+
+/// The failed cycle is the first of a new hour: its rows go in that hour, as
+/// they would have had it not failed.
+#[test]
+fn the_rows_of_a_failed_cycle_go_in_their_own_partition() {
+    let root = tmp("tapped_roll");
+    let g = GraphBuilder::new();
+    let tap = ArrowTap::new();
+    let seen = tap.clone();
+    let quotes = g.replay([5, HOUR + 5].map(|t| (q(t, 1.0, 1), NanoTime::new(t))));
+    let checked = quotes.with_time().try_map(move |(time, burst)| {
+        seen.push(*time, burst[0].clone())?;
+        anyhow::ensure!(u64::from(*time) < HOUR, "does not parse");
+        Ok(())
+    });
+    tap.write_partitioned(&checked, &root, TimePartition::Hour, segmented_batches())
+        .unwrap();
+    g.build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Forever)
+        .unwrap_err();
+    let (at, row) = (NanoTime::new, |t| CaptureItem::Row(q(t, 1.0, 1)));
+    assert_eq!(
+        replay_capture::<Quote>(&root),
+        [
+            (at(0), vec![CaptureItem::Started]),
+            (at(5), vec![row(5)]),
+            (
+                at(HOUR + 5),
+                vec![row(HOUR + 5), CaptureItem::Stopped { clean: true }]
+            ),
+        ]
+    );
+    assert_eq!(arrow_segments(&root).unwrap().len(), 2);
+}
+
+/// A row pushed when nothing takes it, in a cycle `after` does not tick in, is
+/// written late but at its own time.
+#[test]
+fn a_tapped_row_keeps_its_time_whenever_it_is_taken() {
+    let dir = tmp("tapped_late");
+    let g = GraphBuilder::new();
+    let tap = ArrowTap::new();
+    let seen = tap.clone();
+    let ticks = g.ticker(Duration::from_nanos(10)).count();
+    let _all = ticks
+        .with_time()
+        .for_each(move |&(time, n)| seen.push(time, q(n, 0.0, 0)));
+    let thirds = ticks.filter_value(|n| n % 3 == 0);
+    tap.write(&thirds, dir.join("feed.arrows"), segmented_batches())
+        .unwrap();
+    g.build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(5))
+        .unwrap();
+    let times: Vec<_> = read_stamped(&dir.join("feed.000001.arrows"))
+        .iter()
+        .map(|r| (r.time, r.ts))
+        .collect();
+    assert_eq!(times, [(0, 1), (10, 2), (20, 3), (30, 4), (40, 5)]);
+}
+
+/// A row that cannot be written at teardown is reported and costs only itself;
+/// the segment, which is missing it, is not marked closed.
+#[test]
+fn a_tapped_row_that_cannot_be_written_is_not_passed_over() {
+    let dir = tmp("tapped_flaky");
+    let g = GraphBuilder::new();
+    let tap = ArrowTap::new();
+    let seen = tap.clone();
+    let ticks = g.ticker(Duration::from_nanos(10)).count();
+    let checked = ticks.with_time().for_each(move |&(time, n)| {
+        for qty in [1, if n == 2 { -1 } else { 2 }, 3] {
+            seen.push(time, Flaky { ts: n, qty })?;
+        }
+        anyhow::ensure!(n < 2, "does not parse");
+        Ok(())
+    });
+    tap.write(&checked, dir.join("feed.arrows"), segmented_batches())
+        .unwrap();
+    let err = g
+        .build()
+        .run(RunMode::HistoricalFrom(NanoTime::ZERO), RunFor::Cycles(5))
+        .unwrap_err();
+    // What ended the run, not what teardown found.
+    assert!(format!("{err:#}").contains("does not parse"), "{err:#}");
+    let (_, batches) = read_batches(&dir.join("feed.000001.arrows"));
+    let rows: Vec<(i64, i64)> = batches
+        .iter()
+        .flat_map(|b| serde_arrow::from_record_batch::<Vec<StampedFlaky>>(b).unwrap())
+        .map(|r| (r.time, r.qty))
+        .collect();
+    assert_eq!(rows, [(0, 1), (0, 2), (0, 3), (10, 1), (10, 3)]);
+    assert_eq!(arrow_segments(&dir).unwrap()[0].closed, None);
+}
+
+#[test]
+fn a_tap_misused_says_so() {
+    let run = |time: fn(NanoTime) -> NanoTime| {
+        let dir = tmp("tapped_misuse");
+        let g = GraphBuilder::new();
+        let tap = ArrowTap::new();
+        let seen = tap.clone();
+        let ticks = g.ticker(Duration::from_nanos(10)).count();
+        let _tapped = ticks
+            .with_time()
+            .for_each(move |&(now, n)| seen.push(time(now), q(n, 0.0, 0)));
+        tap.write(&ticks, dir.join("feed.arrows"), segmented())
+            .unwrap();
+        let second = wiring_error(
+            tap.write(&ticks, dir.join("feed.arrows"), segmented()),
+            "one tap, one sink",
+        );
+        assert!(second.contains("already has a sink"), "{second}");
+        let err = g
+            .build()
+            .run(
+                RunMode::HistoricalFrom(NanoTime::new(100)),
+                RunFor::Cycles(3),
+            )
+            .unwrap_err();
+        format!("{err:#}")
+    };
+    let early = run(|now| NanoTime::new(u64::from(now) - 1));
+    assert!(early.contains("outside the run so far"), "{early}");
+    let ahead = run(|now| now + 1);
+    assert!(ahead.contains("outside the run so far"), "{ahead}");
+    let backwards = ArrowTap::new();
+    backwards.push(NanoTime::new(2), q(2, 0.0, 0)).unwrap();
+    let err = backwards.push(NanoTime::new(1), q(1, 0.0, 0)).unwrap_err();
+    assert!(err.to_string().contains("after one at"), "{err}");
+}
+
+/// The interval bounds a tapped row as it does a streamed one: in real time the
+/// sink wakes itself for a feed that has gone quiet.
+#[test]
+fn a_quiet_realtime_tap_is_written_when_the_interval_is_up() {
+    let path = tmp("quiet_tap.arrows");
+    let options = ArrowWriteOptions {
+        flush_interval: Some(Duration::from_millis(50)),
+        ..Default::default()
+    };
+    let g = GraphBuilder::new();
+    let (rows, sender) = g.channel::<Quote>();
+    let tap = ArrowTap::new();
+    let pushed = tap.clone();
+    let tapped = rows
+        .with_time()
+        .for_each(move |(time, burst)| pushed.push(*time, burst[0].clone()));
+    let _sink = tap.write(&tapped, &path, options).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (probe_seen, probe_path) = (seen.clone(), path.clone());
+    let _probe = g.ticker(Duration::from_millis(20)).for_each(move |_| {
+        probe_seen.borrow_mut().push(rows_now(&probe_path));
+        Ok(())
+    });
+    assert!(sender.send(q(1, 1.0, 1)));
+    g.build()
+        .run(
+            RunMode::RealTime,
+            RunFor::Duration(Duration::from_millis(400)),
+        )
+        .unwrap();
+    let seen = seen.take();
+    // Before the end, so by the wake and not by teardown.
+    assert_eq!(seen.last(), Some(&1), "{seen:?}");
+    assert_eq!(batch_rows(&path), [1]);
 }
 
 // ---------------------------------------------------------------------------
