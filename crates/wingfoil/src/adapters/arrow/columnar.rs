@@ -43,6 +43,7 @@ use serde_arrow::schema::{SchemaLike, TracingOptions};
 use wingfoil::{NanoTime, RunMode};
 
 use super::capture;
+use super::tap::ArrowTap;
 use crate::Burst;
 use crate::async_source::{RunParams, produce_async};
 use crate::fluent::{GraphBuilder, Stream, StreamOps};
@@ -309,7 +310,9 @@ pub(crate) trait BatchFileWriter: Sized {
     fn write(&mut self, batch: &RecordBatch) -> Result<()>;
 
     /// Write the format's trailer (end-of-stream marker, footer) and flush.
-    fn finish(self) -> Result<()>;
+    /// Returns a digest of the whole file, from a format that keeps one, for a
+    /// segment's marker to carry.
+    fn finish(self) -> Result<Option<u64>>;
 }
 
 /// Where a batch sink's rows go.
@@ -368,6 +371,63 @@ where
     T: Serialize + DeserializeOwned + Clone + Default + 'static,
     W: BatchFileWriter + 'static,
 {
+    wire_sink::<T, W>(adapter, target, config, options, None, |sink| {
+        stream
+            .with_time()
+            .for_each(move |(time, burst): &(NanoTime, Burst<T>)| {
+                sink.borrow_mut().on_tick(*time, burst)
+            })
+    })
+}
+
+/// [`wire_batch_sink`] for rows that come from a tap: they are taken from it
+/// when `after` ticks, and what is left when the run stops is written before the
+/// file is finished.
+pub(crate) fn wire_tap_sink<T, A, W>(
+    tap: &ArrowTap<T>,
+    after: &Stream<A>,
+    adapter: &'static str,
+    target: SinkTarget,
+    config: SinkConfig,
+    options: W::Options,
+) -> Result<Stream<()>>
+where
+    T: Serialize + DeserializeOwned + Clone + Default + 'static,
+    A: 'static,
+    W: BatchFileWriter + 'static,
+{
+    wire_sink::<T, W>(adapter, target, config, options, Some(tap), |sink| {
+        let tap = tap.clone();
+        after.wire(move |b, h| {
+            b.register_op1(
+                h,
+                "ArrowTapSink",
+                Activation::NONE,
+                (),
+                || (),
+                move |_, _, _: &A, ctx| {
+                    sink.borrow_mut().drain(&tap, ctx.time())?;
+                    Ok(Tick::Value(()))
+                },
+            )
+        })
+    })
+}
+
+/// What the two have in common. `per_tick` wires the node that hands the sink
+/// its rows; what is left in `tap` at teardown is written there.
+fn wire_sink<T, W>(
+    adapter: &'static str,
+    target: SinkTarget,
+    config: SinkConfig,
+    options: W::Options,
+    tap: Option<&ArrowTap<T>>,
+    per_tick: impl FnOnce(Rc<RefCell<BatchSink<T, W>>>) -> Stream<()>,
+) -> Result<Stream<()>>
+where
+    T: Serialize + DeserializeOwned + Clone + Default + 'static,
+    W: BatchFileWriter + 'static,
+{
     let batch = BatchBuilder::<T>::new(adapter, config.time_column.as_deref(), config.batch_size)?;
     let mut sink = BatchSink::<T, W> {
         adapter,
@@ -388,6 +448,7 @@ where
             time_column,
             start: NanoTime::ZERO,
             last_row: None,
+            digest: None,
             failed: false,
         });
     }
@@ -417,12 +478,7 @@ where
         }
     }
     let state = Rc::new(RefCell::new(sink));
-    let per_tick = state.clone();
-    let written = stream
-        .with_time()
-        .for_each(move |(time, burst): &(NanoTime, Burst<T>)| {
-            per_tick.borrow_mut().on_tick(*time, burst)
-        });
+    let written = per_tick(state.clone());
     // The age bound needs waking on a feed that has gone quiet, which no tick
     // of the stream will do: a node of its own that schedules itself for when
     // the oldest pending row falls due. Only in real time. A backtest has no
@@ -457,7 +513,8 @@ where
             })
         }
     };
-    if !config.segments {
+    let tap = tap.cloned();
+    if !config.segments && tap.is_none() {
         return Ok(written.finally(move |_| state.borrow_mut().close_file()));
     }
     let at_start = state.clone();
@@ -478,13 +535,29 @@ where
                     RunMode::RealTime => ctx.time().max(NanoTime::now()),
                     RunMode::HistoricalFrom(_) => ctx.time(),
                 };
-                state.borrow_mut().end_run(end)
+                let mut sink = state.borrow_mut();
+                // What the last cycle pushed and no tick of the sink took,
+                // because the cycle failed first.
+                let left = tap.as_ref().map_or(Ok(()), |tap| {
+                    let left = sink.drain(tap, ctx.time());
+                    tap.end_run();
+                    left
+                });
+                let ended = if config.segments {
+                    sink.end_run(end)
+                } else {
+                    sink.close_file()
+                };
+                left.and(ended)
             },
         );
-        b.compose_spawn_at_start(run.index(), move |_run_mode, _run_for, start| {
-            at_start.borrow_mut().begin_run(start, single.clone())?;
-            Ok(StopHandle::new(()))
-        });
+        if config.segments {
+            b.compose_spawn_at_start(run.index(), move |run_mode, _run_for, start| {
+                let mut sink = at_start.borrow_mut();
+                sink.begin_run(run_mode, start, single.clone())?;
+                Ok(StopHandle::new(()))
+            });
+        }
         run
     }))
 }
@@ -530,6 +603,8 @@ struct Segment {
     time_column: String,
     start: NanoTime,
     last_row: Option<NanoTime>,
+    /// Of the whole file, once it is finished.
+    digest: Option<u64>,
     /// A write failed, so the file may be missing rows: do not mark it closed.
     failed: bool,
 }
@@ -558,7 +633,31 @@ where
 
     /// Segmented sinks: open this run's first file — `single`, or the partition
     /// the run starts in.
-    fn begin_run(&mut self, start: NanoTime, single: Option<PathBuf>) -> Result<()> {
+    ///
+    /// In real time, not before looking at the file the last run left there: a
+    /// clock that has gone back since would have this run overlap it. A backtest
+    /// starts where it is told to, and is taken at its word.
+    fn begin_run(
+        &mut self,
+        run_mode: RunMode,
+        start: NanoTime,
+        single: Option<PathBuf>,
+    ) -> Result<()> {
+        if matches!(run_mode, RunMode::RealTime) {
+            let path = match (&single, &self.router) {
+                (Some(path), _) => Some(path.clone()),
+                (None, Some(router)) => {
+                    let key = PartitionKey::of(start, router.partition);
+                    Some(router.root.join(key.relative_dir()).join(&router.file_name))
+                }
+                (None, None) => None,
+            };
+            if let Some(path) = path
+                && let Some(previous) = SegmentNames::of(&path)?.previous()?
+            {
+                capture::check_clock(&previous).context(self.adapter)?;
+            }
+        }
         self.begin_segment(start);
         match single {
             Some(path) => self.open_file(path),
@@ -572,7 +671,7 @@ where
         if let Some(router) = &mut self.router {
             router.current = None;
         }
-        self.close_segment(end)
+        self.close_segment(end, false)
     }
 
     /// The file about to be opened covers the time from `start`. Nothing to do
@@ -581,21 +680,25 @@ where
         if let Some(segment) = &mut self.segment {
             segment.start = start;
             segment.last_row = None;
+            segment.digest = None;
             segment.failed = false;
         }
     }
 
     /// Finish the open file and, for a segmented sink that lost nothing, record
-    /// that it covers the time until `end`.
-    fn close_segment(&mut self, end: NanoTime) -> Result<()> {
+    /// that it covers the time until `end`, and whether the recorder `rolled`
+    /// from it to another file then or stopped.
+    fn close_segment(&mut self, end: NanoTime, rolled: bool) -> Result<()> {
         let path = self.open.as_ref().map(|file| file.path.clone());
         self.close_file()?;
         if let (Some(path), Some(segment)) = (path, &self.segment)
             && !segment.failed
         {
-            capture::mark_closed(&path, segment.last_row, end.max(segment.start)).with_context(
-                || format!("{}: failed to mark {} closed", self.adapter, path.display()),
-            )?;
+            let end = end.max(segment.start);
+            capture::mark_closed(&path, segment.last_row, end, segment.digest, rolled)
+                .with_context(|| {
+                    format!("{}: failed to mark {} closed", self.adapter, path.display())
+                })?;
         }
         Ok(())
     }
@@ -615,19 +718,67 @@ where
     fn write_burst(&mut self, time: NanoTime, burst: &Burst<T>) -> Result<()> {
         self.route(time)?;
         for record in burst.iter() {
-            let full = self.batch.push(time, record).with_context(|| {
-                format!("{}: writing to {}", self.adapter, self.open_path_display())
-            })?;
-            if full {
-                self.write_pending()?;
-            }
+            self.write_row(time, record)?;
         }
         if self.flush_every_tick {
             self.write_pending()?;
-        } else if self.batch.pending() > 0 {
+        }
+        Ok(())
+    }
+
+    /// Add one row to the batch, and write the batch if that fills it.
+    fn write_row(&mut self, time: NanoTime, record: &T) -> Result<()> {
+        let full = self.batch.push(time, record).with_context(|| {
+            format!("{}: writing to {}", self.adapter, self.open_path_display())
+        })?;
+        if full {
+            self.write_pending()?;
+        } else if !self.flush_every_tick {
             self.pending_since.get_or_insert(time);
         }
         Ok(())
+    }
+
+    /// Write everything `tap` holds, each row at the time it was pushed with,
+    /// which is `now` or, for one nothing took in its own cycle, earlier.
+    ///
+    /// A row that cannot be written is reported and left out, and the rest are
+    /// still written: at teardown there is no later chance to.
+    fn drain(&mut self, tap: &ArrowTap<T>, now: NanoTime) -> Result<()> {
+        let mut result = Ok(());
+        for (time, record) in tap.take() {
+            let written = self.write_pushed(time, &record, now);
+            let wrote = written.is_ok();
+            result = result.and(written);
+            if let Some(segment) = &mut self.segment {
+                if wrote {
+                    segment.last_row = Some(time);
+                }
+                // Of any row so far: a later one may have opened a new file, and
+                // that one may be missing it.
+                segment.failed |= result.is_err();
+            }
+        }
+        if self.flush_every_tick {
+            let written = self.write_pending();
+            if let Some(segment) = &mut self.segment {
+                segment.failed |= written.is_err();
+            }
+            result = result.and(written);
+        }
+        result
+    }
+
+    fn write_pushed(&mut self, time: NanoTime, record: &T, now: NanoTime) -> Result<()> {
+        let start = self.segment.as_ref().map_or(NanoTime::ZERO, |s| s.start);
+        anyhow::ensure!(
+            start <= time && time <= now,
+            "{}: a row was pushed at {time}, outside the run so far ({start} to {now}); push each \
+             at the engine time of its cycle",
+            self.adapter
+        );
+        self.route(time)?;
+        self.write_row(time, record)
     }
 
     /// When the oldest pending row has waited [`flush_interval`]
@@ -668,7 +819,7 @@ where
         }
         let dir = router.root.join(key.relative_dir());
         let path = dir.join(&router.file_name);
-        self.close_segment(time)?;
+        self.close_segment(time, true)?;
         self.begin_segment(time);
         std::fs::create_dir_all(&dir).with_context(|| {
             format!(
@@ -727,7 +878,10 @@ where
             .writer
             .finish()
             .with_context(|| format!("{}: failed to finish {}", self.adapter, file.path.display()));
-        pending.and(finished)
+        if let (Some(segment), Ok(digest)) = (&mut self.segment, &finished) {
+            segment.digest = *digest;
+        }
+        pending.and(finished.map(drop))
     }
 
     fn open_path_display(&self) -> String {
@@ -738,6 +892,63 @@ where
     }
 }
 
+/// The names of the segments of one path.
+struct SegmentNames<'a> {
+    dir: &'a Path,
+    prefix: String,
+    suffix: String,
+}
+
+impl<'a> SegmentNames<'a> {
+    fn of(path: &'a Path) -> Result<Self> {
+        let name =
+            |part: Option<&std::ffi::OsStr>| part.and_then(|p| p.to_str()).map(str::to_owned);
+        let stem = name(path.file_stem())
+            .with_context(|| format!("{} does not name a UTF-8 file", path.display()))?;
+        Ok(Self {
+            dir: match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir,
+                _ => Path::new("."),
+            },
+            prefix: format!("{stem}."),
+            suffix: name(path.extension()).map_or_else(String::new, |e| format!(".{e}")),
+        })
+    }
+
+    fn path(&self, number: u64) -> PathBuf {
+        let (prefix, suffix) = (&self.prefix, &self.suffix);
+        self.dir.join(format!("{prefix}{number:06}{suffix}"))
+    }
+
+    /// The highest number taken; zero if there is none.
+    fn last(&self) -> std::io::Result<u64> {
+        let mut last = 0;
+        for entry in std::fs::read_dir(self.dir)? {
+            let taken = entry?.file_name();
+            let number = taken
+                .to_str()
+                .and_then(|n| n.strip_prefix(&self.prefix))
+                .and_then(|n| n.strip_suffix(&self.suffix))
+                .and_then(|n| n.parse::<u64>().ok());
+            last = last.max(number.unwrap_or(0));
+        }
+        Ok(last)
+    }
+
+    /// The segment created last, if any.
+    fn previous(&self) -> Result<Option<PathBuf>> {
+        match self.last() {
+            Ok(0) => Ok(None),
+            Ok(last) => Ok(Some(self.path(last))),
+            // A partition nothing has been written to.
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => {
+                Err(e).with_context(|| format!("failed to read directory {}", self.dir.display()))
+            }
+        }
+    }
+}
+
 /// Create the next segment of `path`: `dir/data.arrows` becomes
 /// `dir/data.000001.arrows`, or one past the highest number already there.
 ///
@@ -745,32 +956,17 @@ where
 /// `create_new`, which the filesystem refuses if the name exists, so any number
 /// of processes can write to one directory without a lock: the loser of a race
 /// for a name takes the next. Zero-padded, so name order is creation order.
+///
+/// So the numbers in a directory run from one with none left out, which is how a
+/// reader knows of a file that has gone.
 fn create_segment(path: &Path) -> Result<(PathBuf, File)> {
-    let name = |part: Option<&std::ffi::OsStr>| part.and_then(|p| p.to_str()).map(str::to_owned);
-    let stem = name(path.file_stem())
-        .with_context(|| format!("{} does not name a UTF-8 file", path.display()))?;
-    let suffix = name(path.extension()).map_or_else(String::new, |e| format!(".{e}"));
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-
-    let prefix = format!("{stem}.");
-    let mut last: u64 = 0;
-    for entry in std::fs::read_dir(dir)? {
-        let taken = entry?.file_name();
-        let number = taken
-            .to_str()
-            .and_then(|n| n.strip_prefix(&prefix))
-            .and_then(|n| n.strip_suffix(&suffix))
-            .and_then(|n| n.parse::<u64>().ok());
-        last = last.max(number.unwrap_or(0));
-    }
+    let names = SegmentNames::of(path)?;
+    let mut last = names.last()?;
     loop {
         last = last
             .checked_add(1)
-            .with_context(|| format!("no segment number is left under {}", dir.display()))?;
-        let path = dir.join(format!("{prefix}{last:06}{suffix}"));
+            .with_context(|| format!("no segment number is left under {}", names.dir.display()))?;
+        let path = names.path(last);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}

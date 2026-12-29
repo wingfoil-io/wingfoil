@@ -53,13 +53,15 @@
 //! }, Some(64))?;
 //! ```
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 use std::sync::mpsc;
 
 use anyhow::Context;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use tokio::runtime::{Handle, Runtime};
 use wingfoil::{NanoTime, RunFor, RunMode};
 
@@ -156,7 +158,7 @@ pub struct RunParams {
 /// actual [`run`](crate::interp::Runner::run) at graph start, not declared up
 /// front — and must return a stream of `Result<(NanoTime, T)>`. Each `Ok((t, v))`
 /// is delivered at graph time `t` (historical replay) or live (realtime); an
-/// `Err` aborts the run.
+/// `Err` aborts the run, and so does a panic in the producer.
 ///
 /// `buffer_size` bounds the producer→graph backlog in **both** run modes
 /// (matching legacy's bounded `channel_pair`); `None` is unbounded (a fast
@@ -253,7 +255,8 @@ where
             // arrival, not timestamp, so it stays per-value (take one per value,
             // return `len` per burst) — its receiver never blocks to close a group.
             let is_realtime = matches!(run_mode, RunMode::RealTime);
-            let task = handle.spawn(async move {
+            let on_panic = sender.clone();
+            let producer = async move {
                 match run(params).await {
                     Err(e) => {
                         let _ = sender.send_error(e);
@@ -295,6 +298,19 @@ where
                         let _ = sender.close();
                     }
                 }
+            };
+            // A producer that panics closes nothing and sends nothing, and the
+            // channel stays open (the source keeps a sender of its own), so the
+            // graph would wait on it for ever. Hand it the panic as an error.
+            // Nothing the producer held is used again, so unwind safety is not
+            // in question.
+            let task = handle.spawn(async move {
+                if let Err(panic) = AssertUnwindSafe(producer).catch_unwind().await {
+                    let _ = on_panic.send_error(anyhow::anyhow!(
+                        "produce_async: the producer panicked: {}",
+                        panic_message(&*panic)
+                    ));
+                }
             });
             Ok(StopHandle::new(AbortOnDrop(task)))
         })
@@ -327,6 +343,17 @@ where
         )
     });
     Ok(validated)
+}
+
+/// What a panic said, for an error message.
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    if let Some(message) = panic.downcast_ref::<&str>() {
+        message
+    } else if let Some(message) = panic.downcast_ref::<String>() {
+        message
+    } else {
+        "(no message)"
+    }
 }
 
 /// Aborts a deferred [`produce_async`] producer task when the run tears down (the

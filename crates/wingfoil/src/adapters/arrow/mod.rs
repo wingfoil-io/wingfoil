@@ -46,13 +46,17 @@
 //!   [`ArrowReadOptions`]): deterministic historical replay of an `.arrows`
 //!   file or a directory tree of them, emitting `Stream<Burst<T>>`.
 //!   [`arrow_read_capture`] replays a segmented capture with its recorder's
-//!   starts and stops in the stream.
+//!   starts and stops in the stream, and [`arrow_read_capture_window`] part of
+//!   one.
 //! - **Sink** — the [`ArrowSinkOps`] extension trait on `Stream<Burst<T>>` (and,
 //!   for convenience, `Stream<T>` — each value auto-wrapped into a one-element
 //!   burst), enabled with `use wingfoil::adapters::arrow::ArrowSinkOps;`.
 //!   [`arrow_write`](ArrowSinkOps::arrow_write) writes one file;
 //!   [`arrow_write_partitioned`](ArrowSinkOps::arrow_write_partitioned) writes a
 //!   Hive-partitioned tree (granularity [`TimePartition`]).
+//! - **Tap** — [`ArrowTap`]: the same sink over rows pushed from inside cycles
+//!   rather than carried by a stream, for a capture that must hold the
+//!   [cycle that failed](self#the-cycle-that-ended-the-run).
 //!
 //! # Historical replay (the burst model)
 //!
@@ -149,6 +153,21 @@
 //! Every I/O or serialization error aborts the run with `arrow_write` and path
 //! context.
 //!
+//! ## The cycle that ended the run
+//!
+//! When a node fails, the nodes after it do not run, so a sink fed by a stream
+//! never sees the rows of that cycle. They are often the ones wanted: the
+//! message that did not parse is why there is a capture to look at. Nor can they
+//! be added afterwards as a run of their own. In real time a segment ends when
+//! its recorder stopped, which is later than the cycle that failed, so the rows
+//! would overlap it.
+//!
+//! [`ArrowTap`] is for that. Nodes push rows into it as they see them, and its
+//! sink, wired last, takes them each cycle and once more as the run stops, which
+//! happens after a failure too. The last cycle's rows go where the others went,
+//! in order, at that cycle's engine time. They wait and are written as any other
+//! row; what is different is only that a failed cycle does not lose them.
+//!
 //! # Surviving a restart
 //!
 //! By default a sink **truncates** the file it opens, which is right for the
@@ -174,7 +193,7 @@
 //! both there, and a replay delivers both.) Keep one capture to a directory,
 //! because a directory reads back as one stream.
 //!
-//! Three things to know before turning it on:
+//! Four things to know before turning it on:
 //!
 //! - **Start in an empty directory.** A file written without `segments` beside
 //!   the numbered ones records nothing about when it ran, and
@@ -187,6 +206,16 @@
 //! - **One capture has one time column.** Change
 //!   [`time_column`](ArrowWriteOptions::time_column) between runs and
 //!   [`arrow_read_capture`] refuses the capture at wiring.
+//! - **A clock that has gone back stops the next run from starting.** In real
+//!   time a run looks at the last segment where it is about to write, and fails
+//!   at start, with nothing created, if that one was closed later than now, or
+//!   holds a row from later than now. Recording on would overlap the two. A
+//!   process reads the system clock once and counts from there, so a long run's
+//!   clock drifts from the one its successor starts with, and a prompt restart
+//!   can be refused for a few milliseconds of that; starting again a moment later
+//!   goes through. Only that one segment is looked at. If it was not closed its
+//!   time column is read to find the last row, which on a large unpartitioned
+//!   file takes a while.
 //!
 //! # Was the feed quiet, or was nobody recording?
 //!
@@ -195,8 +224,12 @@
 //! finished, **when it stopped** (in a small marker beside it,
 //! `_data.000001.arrows.closed`, renamed into place whole). A segment without a
 //! marker was cut off: its recorder was running at the last row and for some
-//! unknown time after. A failed write leaves no marker either. A run aborted by
-//! something else does, because the sink still shut down in order.
+//! unknown time after. A failed write leaves no marker either.
+//!
+//! A run aborted by something else does leave one, because the sink still shut
+//! down in order, and reads as a clean stop. `clean` is about whether the time of
+//! the stop is known, not why it came. To have the reason in the capture, push it
+//! as a row of its own through an [`ArrowTap`] before returning the error.
 //!
 //! - [`arrow_segments`] lists a capture's segments with those times.
 //! - [`arrow_read_capture`] replays the capture with the recorder's starts and
@@ -204,24 +237,36 @@
 //!   `Stopped { clean }`. They are in-band, like the status items of
 //!   [`ws_items`](crate::adapters::ws), so a graph sees them in order with the
 //!   rows, and can treat a stop exactly as it would treat losing its feed.
+//! - [`arrow_read_capture_window`] replays the part of it in a range of engine
+//!   times. Its first item is at the start of the window and says whether a
+//!   recorder was running there, so a window that opens on silence says which
+//!   kind. Files outside the window are not read, so damage in them does not stop
+//!   it. The range is on the captured clock, which only a capture's files record;
+//!   [`arrow_read`] stamps rows by a function of the record and has no such
+//!   option, because it would have to read every file to apply one.
 //!
 //! What is *not* knowable is how long a killed recorder outlived its last row,
 //! so a gap after a kill is reported from that row and may be shorter than it
 //! looks. On a feed that can be silent for long, merge a slow `ticker` into the
 //! captured stream as a row of its own: every tick then bounds it.
 //!
-//! Three more limits, all from reading the clock the rows are on:
+//! Two more limits, both from reading the clock the rows are on:
 //!
-//! - **A clock that steps back across a restart hides the gap.** The second
-//!   run's segment then starts before the first one's last row, which is what
-//!   two overlapping recorders look like, and the two read as one stretch.
-//! - **A capture listed while its recorder is rolling to the next partition can
-//!   look cleanly stopped.** The old file is closed a moment before the new one
+//! - **A clock that steps back across a restart can still hide the gap**, where
+//!   the check above does not see it: the last run wrote to another partition,
+//!   was killed and its last row is only a moment ahead, or was closed ahead by
+//!   less than this run took to start. The second run's
+//!   segment then starts before the first one's last row, which is what two
+//!   overlapping recorders look like, and the two read as one stretch.
+//! - **A capture listed while its recorder is rolling to the next partition looks
+//!   stopped**, `clean: false`. The old file is closed a moment before the new one
 //!   exists. Replaying a live capture is a snapshot; list it again to be sure.
-//! - **[`arrow_read_capture`] replays from the capture's start.** Its first
-//!   item is `Started` at the first segment's start, so run it with
-//!   `RunMode::HistoricalFrom(t)` at or before that; a later `t` is an error
-//!   rather than a replay of part of the capture.
+//!
+//! [`arrow_read_capture`] replays from the capture's start: its first item is
+//! `Started` at the first segment's start, so run it with
+//! `RunMode::HistoricalFrom(t)` at or before that. A later `t` is an error, not a
+//! replay of part of the capture. That is what a window is for, and the same
+//! holds of it: `t` at or before where it opens.
 //!
 //! ## After a hard kill
 //!
@@ -233,8 +278,87 @@
 //! | during a write | every batch before it; the one being written is dropped on read |
 //! | while finishing | every row; if the marker was not out, the segment reads as cut off |
 //!
+//! Every batch that survives a kill still has its own checksum, so what is read
+//! back is what was written (below).
+//!
 //! That is a *process* dying. Nothing is `fsync`ed, so a power cut or kernel
 //! crash can also lose what the OS had not written back.
+//!
+//! # Is the file still what was written?
+//!
+//! Arrow IPC has no checksum: flip a bit in a stored number and it is another
+//! number, which a plain reader returns without a word. So the sink adds them,
+//! and the reader checks them unless [`ArrowReadOptions::verify`] is off:
+//!
+//! - **every message** (the schema, then each batch) carries a hash of its own
+//!   bytes, in the `custom_metadata` the IPC format gives a message. Other Arrow
+//!   readers ignore it, and read the file as ever;
+//! - **a closed segment's marker** carries a digest of the whole file.
+//!
+//! What that comes to, for a file written by this adapter whose bytes have
+//! changed since:
+//!
+//! | File | A change is |
+//! |---|---|
+//! | a closed segment | an error, wherever it is. One that is no longer the length it was closed at is an error before any row is read: see [below](self#after-a-file-is-damaged-or-lost) |
+//! | one with no marker: killed, still being written, or written without [`segments`](ArrowWriteOptions::segments) | an error, or the loss of batches at the *end* of the file, with a warning, where it looks like a file cut short |
+//!
+//! In the second row, what looks cut short is a file that has lost its tail, and
+//! one where the damage is to the four bytes that say how long the last batch's
+//! metadata is. Nothing in such a file records how many batches there should be,
+//! so whole batches taken out of it, or put in another order, are not noticed
+//! either. Nor may be a change to the end-of-stream marker, which holds no row. A
+//! closed segment whose *marker* has been damaged is in this row too, with a
+//! warning.
+//!
+//! **In neither does a changed row reach the graph.** A batch is checked before
+//! any of it is delivered. The batches *before* a damaged one have been delivered
+//! by the time it is found, and they are right; the run then fails, naming the
+//! file and where in it the message starts. The digest is compared at the end of
+//! the segment and is for what the batches' own checksums cannot show, whole
+//! batches out of place, so rows of a segment that fails on it alone have been
+//! delivered.
+//!
+//! Not covered:
+//!
+//! - **An adversary.** The hash is XXH64, for disks and copies that go wrong.
+//! - **Files without checksums**, written by another tool or by this adapter
+//!   before it had them. They read, unverified, with a line in the debug log.
+//! - **[`arrow_segments`] does not read the rows of a closed segment**, so it
+//!   checks that segment's header and marker only.
+//! - **What was wrong before it was written.**
+//!
+//! Checksums or none, **no file makes a read hang, end the process or allocate
+//! without bound.** Every length in a message is checked against the bytes the
+//! file has before it is used, and a compressed buffer's claimed size against
+//! what its bytes could hold. A panic in `arrow-ipc`, on something these checks
+//! do not cover, is an error like any other.
+//!
+//! Checksums cost 64 to 128 bytes a batch. Hashing runs at about 7 GB/s, so
+//! replaying a 90 MB capture of 620,000 rows in default batches took 0.63 s with
+//! it or without, and writing one 0.58 s rather than 0.56 (optimized build).
+//! With a batch per tick it is felt: about 3 µs more to write each.
+//! ## After a file is damaged or lost
+//!
+//! | What happened | What a replay does |
+//! |---|---|
+//! | a file with no marker is cut short, the last one included | reads to the cut, then `Stopped { clean: false }`; [`arrow_read`] only logs it |
+//! | a file that was closed is shorter, or longer, than it was | an error from every reader that reads it (a [window](arrow_read_capture_window) that opens after its marker's end passes over it). Delete the marker to have what is left read as a recording cut off |
+//! | a file is gone from among others in its directory | `Stopped { clean: false }` for the gap: the numbers run from 1 with none left out, so one missing is known |
+//! | the file a recorder rolled on to is gone, or that whole partition | the same: a file's marker says if its recorder went on to another at that time |
+//!
+//! [`arrow_segments`] has the last two as
+//! [`missing_before`](ArrowSegment::missing_before) and
+//! [`rolled`](ArrowSegment::rolled). A missing file is reported and not refused,
+//! because the rest of the capture is good and removing a damaged file is how one
+//! gets at it. [`arrow_read`] gives rows alone and says nothing of a missing file.
+//!
+//! What the files cannot show is anything missing from the *start* of a capture,
+//! or a run missing whole: its first file is numbered from 1 in a partition of its
+//! own, and nothing before it mentions it. The end is known only so far: a last
+//! file that rolled on says something followed it, and the highest-numbered file
+//! of a directory leaves no hole. If that matters, keep a list of the files
+//! elsewhere.
 //!
 //! # Compression
 //!
@@ -249,13 +373,13 @@
 //! of every column's buffers, each padded — and shares no history with the
 //! batch before it. So a one-row batch is mostly framing, and compressing it
 //! gains nothing. Measured on 200,000 one-row ticks of ~130-byte JSON-like
-//! text, optimized build:
+//! text in one column beside the time, optimized build:
 //!
 //! | Batch | Uncompressed | zstd |
 //! |---|---|---|
-//! | one per tick | 1088 bytes/row, 5.3 µs | 1147 bytes/row, 14.1 µs |
-//! | 64 rows | 176 bytes/row, 0.9 µs | 38 bytes/row, 1.3 µs |
-//! | 1024 rows | 166 bytes/row, 0.7 µs | 22 bytes/row, 0.9 µs |
+//! | one per tick | 704 bytes/row, 7.1 µs | 769 bytes/row, 13.9 µs |
+//! | 64 rows | 151 bytes/row, 1.1 µs | 27 bytes/row, 1.5 µs |
+//! | 1024 rows | 144 bytes/row, 1.1 µs | 15 bytes/row, 1.2 µs |
 //!
 //! That is why batching is the default, and why it is bounded two ways: a batch
 //! is written when [`batch_size`](ArrowWriteOptions::batch_size) rows are
@@ -266,27 +390,38 @@
 
 mod capture;
 pub(crate) mod columnar;
+mod message;
+mod tap;
 
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use arrow_array::RecordBatch;
-use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_ipc::convert::try_fb_to_schema;
+use arrow_ipc::reader::{read_dictionary, read_record_batch};
+use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use arrow_schema::{ArrowError, SchemaRef};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wingfoil::NanoTime;
 
+use crate::async_source::panic_message;
 use crate::fluent::{GraphBuilder, Stream, StreamOps};
 use crate::{Burst, burst};
 
-pub use capture::{ArrowSegment, CaptureItem, arrow_read_capture, arrow_segments};
+pub use capture::{
+    ArrowSegment, CaptureItem, arrow_read_capture, arrow_read_capture_window, arrow_segments,
+};
 pub use columnar::TimePartition;
 use columnar::{BatchFileWriter, SinkConfig, SinkTarget};
+use message::{Content, Digest, Message, Messages, Stop};
+pub use tap::ArrowTap;
 
 /// The file extension [`arrow_read`] looks for in a directory, and the one the
 /// partitioned sink's default [`file_name`](ArrowWriteOptions::file_name)
@@ -303,12 +438,21 @@ pub struct ArrowReadOptions {
     /// (see [`produce_async`](crate::async_source::produce_async)); `None` is
     /// unbounded. Default `Some(1024)`.
     pub buffer_size: Option<usize>,
+    /// Check the file against the checksums it was written with, so that a
+    /// changed bit is an error and not a changed value. Default `true`. A file
+    /// without any (written by something else, or by an earlier version) reads
+    /// the same either way. See the [module docs](self#is-the-file-still-what-was-written)
+    /// for what is covered and what it costs. With `false` a file that does not
+    /// hold together is still an error; one that does, holding other values, is
+    /// not noticed.
+    pub verify: bool,
 }
 
 impl Default for ArrowReadOptions {
     fn default() -> Self {
         Self {
             buffer_size: Some(1024),
+            verify: true,
         }
     }
 }
@@ -452,7 +596,8 @@ where
 /// under …"`). A later file that cannot be opened, or a batch that fails to
 /// decode or deserialize into `T`, does not panic — it surfaces as a run
 /// failure **mid-stream**, with `arrow_read` and file context, as the reader
-/// reaches it. Record timestamps must be non-decreasing across the whole
+/// reaches it. So does a batch that does not match its checksum, unless
+/// [`verify`](ArrowReadOptions::verify) is off. Record timestamps must be non-decreasing across the whole
 /// replay; an out-of-order record fails the run.
 pub fn arrow_read_with_options<T, F>(
     g: &GraphBuilder,
@@ -470,7 +615,10 @@ where
         g,
         "arrow_read",
         files,
-        move |path: &Path| open_stream(path, skip_headerless, false, None),
+        move |path: &Path| {
+            let marker = capture::read_marker(path)?;
+            open_stream(path, skip_headerless, marker.as_ref(), None, options.verify)
+        },
         get_time,
         options.buffer_size,
     )
@@ -484,47 +632,91 @@ where
 /// file unreadable; a file named by the caller is an error. `projection` names
 /// the columns to decode, by index; `None` is all of them.
 ///
-/// `complete` says the file is known to be whole — a segment whose marker
-/// vouches for its size. Nothing about such a file is excused as a writer
-/// killed part-way: a short header or a short batch is an error.
+/// `marker` is that of a segment that was closed, so the file is known to be
+/// whole: nothing about it is excused as a writer killed part-way, and a short
+/// header or a short batch is an error. With `verify`, every message is checked
+/// against its checksum and the file against the marker's digest.
 fn open_stream(
     path: &Path,
     skip_headerless: bool,
-    complete: bool,
+    marker: Option<&capture::Closed>,
     projection: Option<Vec<usize>>,
+    verify: bool,
 ) -> Result<IpcBatches> {
     let display = path.display();
+    let digest = marker.and_then(|m| m.digest).filter(|_| verify);
     let file = File::open(path).with_context(|| format!("arrow_read: failed to open {display}"))?;
-    let len = file
-        .metadata()
-        .with_context(|| format!("arrow_read: failed to read {display}"))?
-        .len();
-    let reader = match StreamReader::try_new_buffered(EofProbe::new(file), projection) {
-        Ok(reader) => Some(reader),
-        Err(e) => {
+    let mut messages = Messages::new(file, verify)
+        .with_context(|| format!("arrow_read: failed to read {display}"))?;
+    let schema = match messages.next() {
+        Ok(first) => guard_decode(&first, || decode_schema(&first)).map(Some),
+        Err(Stop::Damaged(why)) => Err(ArrowError::IpcError(why)),
+        Err(stop) => {
             let cut_short = skip_headerless
-                && !complete
-                && ends_inside_header(path, len)?
-                && !whole_message_after(path, 0, len)?;
-            if !cut_short {
-                return Err(anyhow::Error::new(e).context(format!(
-                    "arrow_read: failed to read the Arrow IPC stream header of {display}"
-                )));
+                && marker.is_none()
+                && ends_inside_header(path, messages.len)?
+                && !whole_message_after(path, 0, messages.len)?;
+            if cut_short {
+                log::warn!(
+                    "arrow_read: {display} ends before its schema message does, so it holds no \
+                     rows (its writer was killed as it started); skipping it"
+                );
+                Ok(None)
+            } else {
+                let why = match stop {
+                    Stop::Cut { why, .. } => format!("the file ends inside it: {why}"),
+                    _ => "there is none".to_owned(),
+                };
+                Err(ArrowError::IpcError(why))
             }
-            log::warn!(
-                "arrow_read: {display} ends before its schema message does, so it holds no rows \
-                 (its writer was killed as it started); skipping it"
-            );
-            None
         }
-    };
+    }
+    .with_context(|| {
+        format!("arrow_read: failed to read the Arrow IPC stream header of {display}")
+    })?;
+    if verify && schema.is_some() && !messages.summed() {
+        log::debug!("arrow_read: {display} has no checksums, so its rows are not verified");
+    }
     Ok(IpcBatches {
         path: path.to_path_buf(),
-        reader,
-        len,
-        complete,
+        messages,
+        schema,
+        projection,
+        dictionaries: HashMap::new(),
+        complete: marker.is_some(),
+        digest,
         done: false,
     })
+}
+
+fn decode_schema(message: &Message) -> Result<SchemaRef, ArrowError> {
+    let parsed = arrow_ipc::root_as_message(&message.flatbuffer)
+        .map_err(|e| ArrowError::ParseError(e.to_string()))?;
+    let schema = parsed.header_as_schema().ok_or_else(|| {
+        let found = parsed.header_type();
+        ArrowError::IpcError(format!("expected a schema message first, found {found:?}"))
+    })?;
+    try_fb_to_schema(schema).map(Arc::new)
+}
+
+/// Run `decode` on a message, saying where the message is if it fails.
+///
+/// A panic is a failure too. The checks in [`message`] are there so that
+/// `arrow-ipc` is not given what it panics on, but they cannot know everything
+/// it assumes, and a file is not worth a thread.
+fn guard_decode<R>(
+    message: &Message,
+    decode: impl FnOnce() -> Result<R, ArrowError>,
+) -> Result<R, ArrowError> {
+    let why = match catch_unwind(AssertUnwindSafe(decode)) {
+        Ok(Ok(decoded)) => return Ok(decoded),
+        Ok(Err(e)) => e.to_string(),
+        Err(panic) => format!("the decoder panicked: {}", panic_message(&*panic)),
+    };
+    Err(ArrowError::IpcError(format!(
+        "the message at byte {}: {why}",
+        message.start
+    )))
 }
 
 /// Whether a file is the start of an Arrow IPC stream and nothing more: empty,
@@ -568,26 +760,35 @@ fn ends_inside_header(path: &Path, file_len: u64) -> Result<bool> {
 /// recorder that is still running finishes the batch the read ran out in and
 /// writes the next, and scanning those would call a healthy capture damaged.
 fn whole_message_after(path: &Path, from: u64, upto: u64) -> Result<bool> {
+    /// Read at a time, so that the scan of a large file is not a copy of it.
+    const STEP: u64 = 1 << 20;
+    /// More than the flatbuffer of any batch: a buffer takes sixteen bytes of it.
+    const MOST_METADATA: u64 = 1 << 20;
     let context = || format!("arrow_read: failed to read {}", path.display());
     let mut file = File::open(path).with_context(context)?;
-    let begin = from.saturating_add(8);
-    file.seek(SeekFrom::Start(begin)).with_context(context)?;
-    let mut rest = Vec::new();
-    file.take(upto.saturating_sub(begin))
-        .read_to_end(&mut rest)
-        .with_context(context)?;
-    let mut at = 0;
-    while at + 8 <= rest.len() {
-        if is_whole_message(&rest[at..]) {
-            return Ok(true);
+    let mut begin = from.saturating_add(8);
+    let mut window = Vec::new();
+    while begin < upto {
+        file.seek(SeekFrom::Start(begin)).with_context(context)?;
+        window.clear();
+        (&mut file)
+            .take((upto - begin).min(STEP + 8 + MOST_METADATA))
+            .read_to_end(&mut window)
+            .with_context(context)?;
+        for at in (0..window.len().min(STEP as usize)).step_by(8) {
+            let left = upto - begin - at as u64;
+            if is_whole_message(&window[at..], left) {
+                return Ok(true);
+            }
         }
-        at += 8;
+        begin += STEP;
     }
     Ok(false)
 }
 
-/// Whether `bytes` begins with a whole record-batch or dictionary message.
-fn is_whole_message(bytes: &[u8]) -> bool {
+/// Whether `bytes` begins with a whole record-batch or dictionary message, of
+/// which the file has `left` bytes from there on.
+fn is_whole_message(bytes: &[u8], left: u64) -> bool {
     let Some((head, rest)) = bytes.split_first_chunk::<8>() else {
         return false;
     };
@@ -606,34 +807,7 @@ fn is_whole_message(bytes: &[u8]) -> bool {
         arrow_ipc::MessageHeader::RecordBatch | arrow_ipc::MessageHeader::DictionaryBatch
     );
     let body = u64::try_from(message.bodyLength()).unwrap_or(u64::MAX);
-    is_batch && body <= (rest.len() - meta_len) as u64
-}
-
-/// A file that counts what is read from it and remembers whether a read ran
-/// into its end.
-struct EofProbe {
-    file: File,
-    read: u64,
-    hit_eof: bool,
-}
-
-impl EofProbe {
-    fn new(file: File) -> Self {
-        Self {
-            file,
-            read: 0,
-            hit_eof: false,
-        }
-    }
-}
-
-impl Read for EofProbe {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.file.read(buf)?;
-        self.read += n as u64;
-        self.hit_eof |= n == 0 && !buf.is_empty();
-        Ok(n)
-    }
+    is_batch && body <= left.saturating_sub(8 + meta_len as u64)
 }
 
 /// The batches of one `.arrows` file, ending at the last **complete** one.
@@ -652,84 +826,141 @@ impl Read for EofProbe {
 /// - a stream that ends before the file does — a zeroed tail reads as an
 ///   end-of-stream marker — has lost what followed.
 ///
-/// What cannot be told apart is damage to the length of the *last* batch of a
-/// file nothing vouches for: that reads as a batch cut short.
+/// What cannot be told apart is damage to the metadata length of the *last*
+/// batch of a file nothing vouches for: that reads as a batch cut short. (Its
+/// body length is in the metadata, which has a checksum.)
 struct IpcBatches {
     path: PathBuf,
+    messages: Messages,
     /// `None` for a file that ends before its schema message does.
-    reader: Option<StreamReader<BufReader<EofProbe>>>,
-    /// The file's length when it was opened.
-    len: u64,
+    schema: Option<SchemaRef>,
+    /// The columns to decode, by index.
+    projection: Option<Vec<usize>>,
+    dictionaries: HashMap<i64, ArrayRef>,
     /// The file is known to be whole; see [`open_stream`].
     complete: bool,
+    /// What the file's digest should come to.
+    digest: Option<u64>,
     done: bool,
 }
 
 impl IpcBatches {
     /// The file's schema; `None` for a file that ends inside it.
     fn schema(&self) -> Option<SchemaRef> {
-        self.reader.as_ref().map(StreamReader::schema)
+        self.schema.clone()
     }
-}
 
-/// How far into the file the reader has consumed.
-fn consumed(reader: &StreamReader<BufReader<EofProbe>>) -> u64 {
-    let buffered = reader.get_ref();
-    buffered.get_ref().read - buffered.buffer().len() as u64
+    /// The batch in a message; `None` for a dictionary, which is kept for the
+    /// batches after it.
+    fn decode(
+        &mut self,
+        schema: &SchemaRef,
+        message: &mut Message,
+    ) -> Result<Option<RecordBatch>, ArrowError> {
+        let body = std::mem::take(&mut message.body).into();
+        guard_decode(message, || {
+            let parsed = arrow_ipc::root_as_message(&message.flatbuffer)
+                .map_err(|e| ArrowError::ParseError(e.to_string()))?;
+            let version = parsed.version();
+            if let Some(batch) = parsed.header_as_record_batch() {
+                return read_record_batch(
+                    &body,
+                    batch,
+                    schema.clone(),
+                    &self.dictionaries,
+                    self.projection.as_deref(),
+                    &version,
+                )
+                .map(Some);
+            }
+            if let Some(batch) = parsed.header_as_dictionary_batch() {
+                read_dictionary(&body, batch, schema, &mut self.dictionaries, &version)?;
+                return Ok(None);
+            }
+            Err(ArrowError::IpcError(format!(
+                "expected a record batch, found {:?}",
+                parsed.header_type()
+            )))
+        })
+    }
+
+    /// Whether the stream ended as it should have.
+    fn check_end(&self) -> Result<(), String> {
+        let (end, left) = (self.messages.at, self.messages.left_over());
+        if left > 0 {
+            return Err(format!(
+                "the stream ends at byte {end} of {}, with {left} bytes after it",
+                self.messages.len
+            ));
+        }
+        if self
+            .digest
+            .is_some_and(|digest| digest != self.messages.digest())
+        {
+            return Err(format!(
+                "its {end} bytes do not match the digest taken when it was closed"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a file that ran out inside the message at `start` had been cut
+    /// short there. If not, it is damaged.
+    fn check_cut(&self, start: u64, why: &str, certain: bool) -> Result<(), String> {
+        if self.complete {
+            return Err(format!(
+                "a record batch at byte {start} runs past the end of a file that was closed \
+                 whole: {why}"
+            ));
+        }
+        if certain {
+            return Ok(());
+        }
+        match whole_message_after(&self.path, start, self.messages.len) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(format!(
+                "a record batch at byte {start} claims more bytes than the file has, and there \
+                 are whole batches after it: {why}"
+            )),
+            Err(scan) => Err(format!("{scan:#}: {why}")),
+        }
+    }
 }
 
 impl Iterator for IpcBatches {
     type Item = std::result::Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let reader = self.reader.as_mut()?;
-        let display = self.path.display();
-        let start = consumed(reader);
-        let damaged = |why: String| Some(Err(ArrowError::IpcError(why)));
-        match reader.next() {
-            Some(Ok(batch)) => Some(Ok(batch)),
-            None => {
-                self.done = true;
-                let end = consumed(reader);
-                if end < self.len {
-                    return damaged(format!(
-                        "the stream ends at byte {end} of {}, with {} bytes after it",
-                        self.len,
-                        self.len - end
-                    ));
-                }
-                None
-            }
-            Some(Err(e)) if reader.get_ref().get_ref().hit_eof => {
-                self.done = true;
-                if self.complete {
-                    return damaged(format!(
-                        "a record batch at byte {start} runs past the end of a file that was \
-                         closed whole: {e}"
-                    ));
-                }
-                let seen = reader.get_ref().get_ref().read;
-                match whole_message_after(&self.path, start, seen) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        return damaged(format!(
-                            "a record batch at byte {start} claims more bytes than the file \
-                             has, and there are whole batches after it: {e}"
-                        ));
+        let schema = self.schema.clone()?;
+        while !self.done {
+            let start = self.messages.at;
+            let ended = match self.messages.next() {
+                Ok(mut message) => match self.decode(&schema, &mut message) {
+                    Ok(None) => continue,
+                    Ok(Some(batch)) => return Some(Ok(batch)),
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(e));
                     }
-                    Err(scan) => return damaged(format!("{scan:#}: {e}")),
+                },
+                Err(Stop::End) => self.check_end(),
+                Err(Stop::Damaged(why)) => Err(why),
+                Err(Stop::Cut { why, certain }) => {
+                    self.check_cut(start, &why, certain).inspect(|()| {
+                        log::warn!(
+                            "arrow_read: {} ends part-way through a record batch at byte {start}, \
+                             which is dropped (its writer was killed, or is still writing): {why}",
+                            self.path.display()
+                        );
+                    })
                 }
-                log::warn!(
-                    "arrow_read: {display} ends part-way through a record batch, which is dropped \
-                     (its writer was killed, or is still writing): {e}"
-                );
-                None
+            };
+            self.done = true;
+            if let Err(why) = ended {
+                return Some(Err(ArrowError::IpcError(why)));
             }
-            Some(Err(e)) => Some(Err(e)),
         }
+        None
     }
 }
 
@@ -896,34 +1127,66 @@ fn sink_config(options: ArrowWriteOptions) -> SinkConfig {
     }
 }
 
-/// One `.arrows` file: an IPC stream writer over a buffered file. Every batch
-/// is flushed to the OS as soon as it is written, which is what makes the file
+/// One `.arrows` file: an IPC stream over a buffered file. Every batch is
+/// flushed to the OS as soon as it is written, which is what makes the file
 /// tailable and crash-tolerant.
+///
+/// `arrow-ipc` encodes the batches, and [`message`] frames them, with checksums.
 struct IpcFile {
-    writer: StreamWriter<BufWriter<File>>,
+    out: BufWriter<File>,
+    digest: Digest,
+    options: IpcWriteOptions,
+    dictionaries: DictionaryTracker,
+    context: IpcWriteContext,
 }
 
 impl BatchFileWriter for IpcFile {
     type Options = IpcWriteOptions;
 
     fn create(file: File, schema: &SchemaRef, options: &IpcWriteOptions) -> Result<Self> {
-        let mut writer =
-            StreamWriter::try_new_with_options(BufWriter::new(file), schema, options.clone())?;
+        let mut out = BufWriter::new(file);
+        let mut digest = Digest::new();
+        let head = message::head(Content::Schema(schema), &[])?;
+        digest.add(&head);
+        out.write_all(&head)?;
         // The schema message on disk now: a sink that never sees a row still
         // leaves a valid, empty stream behind.
-        writer.flush()?;
-        Ok(Self { writer })
+        out.flush()?;
+        Ok(Self {
+            out,
+            digest,
+            options: options.clone(),
+            dictionaries: DictionaryTracker::new(false),
+            context: IpcWriteContext::default(),
+        })
     }
 
     fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.writer.write(batch)?;
-        self.writer.flush()?;
+        let (dictionaries, encoded) = IpcDataGenerator::default().encode(
+            batch,
+            &mut self.dictionaries,
+            &self.options,
+            &mut self.context,
+        )?;
+        // Schemas are traced from a type, which never makes a dictionary column.
+        anyhow::ensure!(
+            dictionaries.is_empty(),
+            "dictionary columns are not supported"
+        );
+        let body = &encoded.arrow_data;
+        let head = message::head(Content::Batch(&encoded.ipc_message), body)?;
+        self.digest.add(&head);
+        self.out.write_all(&head)?;
+        self.out.write_all(body)?;
+        self.out.flush()?;
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
-        self.writer.finish()?;
-        Ok(())
+    fn finish(mut self) -> Result<Option<u64>> {
+        self.digest.add(&message::END_OF_STREAM);
+        self.out.write_all(&message::END_OF_STREAM)?;
+        self.out.flush()?;
+        Ok(Some(self.digest.finish()))
     }
 }
 
@@ -934,15 +1197,17 @@ mod tests {
     /// A `Default` is a compatibility surface: pinned so a change is a
     /// decision, not a drift.
     #[test]
-    fn read_default_is_bounded() {
-        assert_eq!(ArrowReadOptions::default().buffer_size, Some(1024));
+    fn read_defaults_are_pinned() {
+        let d = ArrowReadOptions::default();
+        assert_eq!(d.buffer_size, Some(1024));
+        assert!(d.verify);
     }
 
     /// A file of two one-row batches, and where its header and first batch end.
     fn two_batches(name: &str) -> (PathBuf, u64, u64) {
         use arrow_array::Int64Array;
+        use arrow_ipc::writer::StreamWriter;
         use arrow_schema::{DataType, Field, Schema};
-        use std::sync::Arc;
 
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
         let batch = |n| {

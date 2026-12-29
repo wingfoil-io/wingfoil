@@ -104,6 +104,11 @@ arrow-ipc = { version = "60.0", default-features = false, optional = true }
 serde_arrow = { version = "0.15", default-features = false, features = [
     "arrow-60",
 ], optional = true }
+# The checksums in and beside an `.arrows` file. `parquet` pulls the same crate
+# with the same feature, so it is new only to an `arrow`-only build.
+twox-hash = { version = "2.1", default-features = false, features = [
+    "xxhash64",
+], optional = true }
 
 # `parquet` feature: the Apache Parquet replay source + file sink, built on the
 # `arrow` adapter's columnar core (so the feature implies `arrow`). Default
@@ -432,6 +437,7 @@ arrow = [
     "dep:arrow-schema",
     "dep:arrow-ipc",
     "dep:serde_arrow",
+    "dep:twox-hash",
     "async",
     "dep:async-stream",
 ]
