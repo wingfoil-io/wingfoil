@@ -130,6 +130,13 @@ fn per_tick() -> ArrowWriteOptions {
     }
 }
 
+fn buffered(buffer_size: Option<usize>) -> ArrowReadOptions {
+    ArrowReadOptions {
+        buffer_size,
+        ..Default::default()
+    }
+}
+
 type Ticks = Vec<(NanoTime, Vec<Quote>)>;
 
 fn flatten(ticks: Vec<(NanoTime, Burst<Quote>)>) -> Ticks {
@@ -348,12 +355,12 @@ fn bounded_replay_matches_unbounded() {
     rows.extend((6..20).map(|t| q(t, 2.0, t as i64)));
     write_fixture(&path, &rows, 3);
 
-    let unbounded = replay(&path, ArrowReadOptions { buffer_size: None });
+    let unbounded = replay(&path, buffered(None));
     assert_eq!(unbounded.len(), 2 + 1 + 14);
     assert_eq!(unbounded[2], (NanoTime::new(5), rows[2..9].to_vec()));
     for bound in [Some(2), Some(5)] {
         assert_eq!(
-            replay(&path, ArrowReadOptions { buffer_size: bound }),
+            replay(&path, buffered(bound)),
             unbounded,
             "buffer_size {bound:?}"
         );
@@ -607,11 +614,7 @@ fn many_batches_round_trip() {
         .map(|n| (NanoTime::new(n), vec![q(n, n as f64, -(n as i64))]))
         .collect();
     for bound in [None, Some(2), Some(5)] {
-        assert_eq!(
-            replay(&path, ArrowReadOptions { buffer_size: bound }),
-            expected,
-            "{bound:?}"
-        );
+        assert_eq!(replay(&path, buffered(bound)), expected, "{bound:?}");
     }
 }
 

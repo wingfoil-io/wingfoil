@@ -7805,6 +7805,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trybuild",
+ "twox-hash",
  "webpki-roots 1.0.10",
  "wingfoil-derive",
  "wingfoil-wire-types",

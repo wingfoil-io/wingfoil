@@ -309,7 +309,9 @@ pub(crate) trait BatchFileWriter: Sized {
     fn write(&mut self, batch: &RecordBatch) -> Result<()>;
 
     /// Write the format's trailer (end-of-stream marker, footer) and flush.
-    fn finish(self) -> Result<()>;
+    /// Returns a digest of the whole file, from a format that keeps one, for a
+    /// segment's marker to carry.
+    fn finish(self) -> Result<Option<u64>>;
 }
 
 /// Where a batch sink's rows go.
@@ -388,6 +390,7 @@ where
             time_column,
             start: NanoTime::ZERO,
             last_row: None,
+            digest: None,
             failed: false,
         });
     }
@@ -530,6 +533,8 @@ struct Segment {
     time_column: String,
     start: NanoTime,
     last_row: Option<NanoTime>,
+    /// Of the whole file, once it is finished.
+    digest: Option<u64>,
     /// A write failed, so the file may be missing rows: do not mark it closed.
     failed: bool,
 }
@@ -581,6 +586,7 @@ where
         if let Some(segment) = &mut self.segment {
             segment.start = start;
             segment.last_row = None;
+            segment.digest = None;
             segment.failed = false;
         }
     }
@@ -593,7 +599,8 @@ where
         if let (Some(path), Some(segment)) = (path, &self.segment)
             && !segment.failed
         {
-            capture::mark_closed(&path, segment.last_row, end.max(segment.start)).with_context(
+            let end = end.max(segment.start);
+            capture::mark_closed(&path, segment.last_row, end, segment.digest).with_context(
                 || format!("{}: failed to mark {} closed", self.adapter, path.display()),
             )?;
         }
@@ -727,7 +734,10 @@ where
             .writer
             .finish()
             .with_context(|| format!("{}: failed to finish {}", self.adapter, file.path.display()));
-        pending.and(finished)
+        if let (Some(segment), Ok(digest)) = (&mut self.segment, &finished) {
+            segment.digest = *digest;
+        }
+        pending.and(finished.map(drop))
     }
 
     fn open_path_display(&self) -> String {

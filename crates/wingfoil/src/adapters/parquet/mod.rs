@@ -596,9 +596,9 @@ impl BatchFileWriter for ParquetFile {
         Ok(())
     }
 
-    fn finish(self) -> Result<()> {
+    fn finish(self) -> Result<Option<u64>> {
         self.writer.close()?;
-        Ok(())
+        Ok(None)
     }
 }
 

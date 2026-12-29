@@ -22,6 +22,8 @@ adapters/
                         #   trace_fields, BatchBuilder, TimePartition +
                         #   PartitionKey, BatchFileWriter, wire_batch_sink,
                         #   input_files, replay_batch_files
+  arrow/message.rs      # one IPC message: framing, bounds checks, checksums
+                        #   (written by `head`, checked by `Messages::next`)
   arrow/capture.rs      # segments: start/closed records, arrow_segments,
                         #   arrow_read_capture, CaptureItem
   arrow/CLAUDE.md       # this file
@@ -30,7 +32,7 @@ adapters/
 ## Feature gating
 
 ```toml
-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:serde_arrow", "async", "dep:async-stream"]
+arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:serde_arrow", "dep:twox-hash", "async", "dep:async-stream"]
 arrow-zstd = ["arrow", "arrow-ipc/zstd"]
 ```
 
@@ -44,7 +46,7 @@ lz4 is not offered (add `arrow-ipc/lz4` and a variant when someone needs it).
 | Item | Kind | Notes |
 |---|---|---|
 | `arrow_read(g, path, get_time)` | source | `Result<Stream<Burst<T>>>`; `path` is a file or a directory |
-| `arrow_read_with_options(g, path, get_time, ArrowReadOptions)` | source | `buffer_size`, default `Some(1024)` |
+| `arrow_read_with_options(g, path, get_time, ArrowReadOptions)` | source | `buffer_size`, default `Some(1024)`; `verify`, default `true` |
 | `arrow_read_capture::<T>(g, path, ArrowReadOptions)` | source | `Result<Stream<Burst<CaptureItem<T>>>>`; segmented captures only; rows stamped from the file's time column, so no `get_time` |
 | `arrow_segments(path)` | function | `Result<Vec<ArrowSegment>>`: `path`, `start`, `last_row`, `closed`, `end()` |
 | `CaptureItem<T>` | enum | `Started` / `Row(T)` / `Stopped { clean }` |
@@ -93,25 +95,59 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
 - **A file without the end-of-stream marker still reads** (arrow-ipc treats
   EOF at a message boundary as end of stream), which is what makes a crash
   lose only the pending rows and a mid-run read possible. EOF *inside* a
-  message is an error to arrow-ipc; `IpcBatches` ends the stream there instead,
-  with a warning. **Running into the end of the file does not by itself mean a
-  kill**: a damaged length does it too. So it is damage, and an error, when a
-  whole message follows (`whole_message_after`), when the segment's marker
-  vouches for the file (`complete`), or when the stream ends before the file
-  does (a zeroed tail). **Both checks are judged on what the failed read saw,
-  not on the file as it is now**: the scan stops at the bytes that read had
-  taken (`EofProbe.read`), and the header check uses the length at open. A
+  message ends the stream there instead, with a warning (`IpcBatches`).
+  **Running into the end of the file does not by itself mean a kill**: a
+  damaged length does it too. So it is damage, and an error, when a whole
+  message follows (`whole_message_after`), when the segment's marker vouches for
+  the file (`complete`), when the message's head does not match its checksum, or when the stream ends before the file does (a zeroed tail).
+  **Both checks are judged on what the failed read saw, not on the file as it is
+  now**: the scan and the header check stop at the length the file had when the
+  read found it too short (`Messages::len`). A
   live recorder finishes the batch and writes the next in between, and looking
   at those bytes called a healthy capture damaged. Pinned by
   `the_damage_scan_stops_where_the_failed_read_did` and
   `the_header_check_uses_the_length_at_open` (unit tests in `mod.rs`). Pinned by
   `a_damaged_length_with_batches_after_it_is_an_error_not_a_short_file`,
   `a_zeroed_tail_is_an_error_not_an_early_end` and
-  `damage_in_a_closed_segment_is_an_error_not_a_clean_stop`. A damaged length in
-  the last batch of an unclosed file still reads as a cut; nothing can tell. A
+  `damage_in_a_closed_segment_is_an_error_not_a_clean_stop`. A damaged
+  *metadata* length in the last batch of an unclosed file still reads as a cut;
+  nothing can tell. (Its body length is under the head's checksum.) A
   batch over the 8 KiB write buffer takes several `write`s, so a kill does leave
   such files. Pinned at every byte offset by
   `a_file_cut_at_any_byte_reads_back_to_its_last_whole_batch`.
+- **`arrow-ipc` only sees messages that have been checked.** It panics on a
+  buffer outside its body and allocates a compressed buffer's claimed size
+  before decompressing, and a panic on the producer thread used to hang the run.
+  So `message.rs` does the framing: no length is used before it is held against
+  the bytes the file has, and `check_batch` checks buffers, claimed sizes and row
+  counts, with or without checksums. `guard_decode`'s `catch_unwind` is the
+  backstop for what those miss (it does catch some: a row count that disagrees
+  with a validity bitmap, in a file without checksums). It cannot be the only
+  defence, because a failed allocation aborts. Pinned by the `a_body_length_*`,
+  `a_huge_claimed_*` and `a_flipped_bit_in_a_file_without_checksums_*` tests in
+  `tests/arrow_integrity.rs`.
+- **Every message this sink writes has a checksum** in the IPC `Message`'s
+  `custom_metadata`, over head and body separately; the format is in
+  `message.rs`'s header. `arrow-ipc` neither writes nor exposes that field, so
+  `head` rebuilds the flatbuffer with its public builders, and `StreamWriter` /
+  `StreamReader` are not used. The schema message's checksum is what says the
+  rest must have one: a message that differs from it is an error, so losing the
+  checksum is not a way past it. pyarrow and Polars read the files as ever, and
+  `arrow_adapter.rs` reads them with plain `arrow-ipc`.
+- **A checksum is checked before its batch is delivered; the marker's digest at
+  the end of the segment.** No second pass, and no changed row gets out. The
+  digest is what covers the order and number of batches; it is over the heads
+  (each holds its body's hash) and the end marker, so nothing is hashed twice.
+  Pinned by `a_flipped_bit_in_a_closed_segment_is_an_error`,
+  `a_flipped_bit_in_an_unclosed_file_never_alters_a_row` and
+  `two_batches_swapped_in_a_closed_segment_are_an_error`. The `every_*` / `no_*`
+  variants flip every bit of a small file and are `#[ignore]`d: run them after
+  touching `message.rs`.
+- **The marker's last line is a checksum of the marker** (`check=`); one that
+  does not match is not believed, and the segment reads as cut off. A marker or
+  a file from before any of this reads unverified. Pinned by
+  `a_flipped_bit_in_a_marker_is_not_believed` and
+  `a_capture_from_before_checksums_still_reads`.
 - **Compressing one-row batches saves little or nothing.** Numbers in the module
   docs; pinned by `zstd_round_trips_and_shrinks_batched_text`.
 - **The `time` column is `Timestamp(Nanosecond, None)`** and deserializes into
@@ -178,10 +214,12 @@ Canonical list: the `# Deviations` block in `arrow/mod.rs` (departures from the
 | File | Gate | Needs |
 |---|---|---|
 | `tests/arrow_adapter.rs` | `#![cfg(feature = "arrow")]`, `mod compressed` on `arrow-zstd` | nothing |
+| `tests/arrow_integrity.rs` | `#![cfg(feature = "arrow")]`, zstd too on `arrow-zstd` | nothing; each read has a time limit. `WF_LIVE_READ_SECS` lengthens the read-while-writing test |
 | inline `mod tests` in `arrow/mod.rs` / `arrow/columnar.rs` | feature | nothing |
 
 ```bash
 cargo test -p wingfoil --features arrow-zstd --test arrow_adapter
+cargo test -p wingfoil --features arrow-zstd --test arrow_integrity -- --include-ignored
 cargo test -p wingfoil --features arrow --lib adapters::arrow
 ```
 

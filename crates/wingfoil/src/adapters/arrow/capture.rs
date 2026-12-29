@@ -19,6 +19,7 @@ use serde::de::DeserializeOwned;
 use wingfoil::NanoTime;
 
 use super::columnar::{self, Merge, RowTime};
+use super::message::{hex, xxh64};
 use super::{ArrowReadOptions, EXTENSION, open_stream};
 use crate::Burst;
 use crate::async_source::{RunParams, produce_async};
@@ -48,13 +49,24 @@ pub(super) fn segment_schema(schema: &Schema, time_column: &str, start: NanoTime
 /// Written whole under a temporary name and renamed into place, so the marker is
 /// there in full or not at all. It carries the segment's size: neither file is
 /// `fsync`ed, and after a power cut a marker that outlived part of its segment
-/// must not vouch for it.
-pub(super) fn mark_closed(segment: &Path, last_row: Option<NanoTime>, end: NanoTime) -> Result<()> {
+/// must not vouch for it. `digest` is of the segment's bytes, and what lets a
+/// reader find any change to them. The last line is a checksum of the lines
+/// above it, so that a damaged marker is not believed either.
+pub(super) fn mark_closed(
+    segment: &Path,
+    last_row: Option<NanoTime>,
+    end: NanoTime,
+    digest: Option<u64>,
+) -> Result<()> {
     let bytes = std::fs::metadata(segment)?.len();
     let mut text = format!("end={}\nbytes={bytes}\n", u64::from(end));
     if let Some(last_row) = last_row {
         text.push_str(&format!("last_row={}\n", u64::from(last_row)));
     }
+    if let Some(digest) = digest {
+        text.push_str(&format!("xxh64={}\n", hex(digest)));
+    }
+    text.push_str(&format!("check={}\n", hex(xxh64(&[text.as_bytes()]))));
     let marker = marker_path(segment);
     let partial = marker.with_extension("closed.tmp");
     std::fs::write(&partial, text)?;
@@ -69,37 +81,64 @@ fn marker_path(segment: &Path) -> PathBuf {
     segment.with_file_name(format!("_{name}.closed"))
 }
 
-/// What a segment's marker says; `None` if there is none, or none that can be
-/// believed.
-struct Closed {
+/// What a segment's marker says.
+#[derive(Debug, PartialEq)]
+pub(super) struct Closed {
     end: NanoTime,
+    bytes: u64,
     last_row: Option<NanoTime>,
+    /// Of the segment's bytes; `None` in a marker from before it was recorded.
+    pub(super) digest: Option<u64>,
 }
 
-fn read_marker(segment: &Path) -> Option<Closed> {
-    let text = std::fs::read_to_string(marker_path(segment)).ok()?;
-    let field = |key: &str| {
+/// A segment's marker; `None` if there is none, or none that can be believed.
+pub(super) fn read_marker(segment: &Path) -> Option<Closed> {
+    let text = match std::fs::read(marker_path(segment)) {
+        Ok(text) => text,
+        Err(_) => return None,
+    };
+    let why = match parse_marker(&text) {
+        None => "has a damaged marker",
+        Some(closed) if std::fs::metadata(segment).ok()?.len() != closed.bytes => {
+            "is not the size it was closed at"
+        }
+        Some(closed) => return Some(closed),
+    };
+    log::warn!("arrow: {} {why}; treating it as cut off", segment.display());
+    None
+}
+
+fn parse_marker(text: &[u8]) -> Option<Closed> {
+    let text = std::str::from_utf8(text).ok()?;
+    let line = |key: &str| {
         text.lines()
             .filter_map(|line| line.split_once('='))
             .find(|(k, _)| *k == key)
-            .and_then(|(_, v)| v.parse::<u64>().ok())
+            .map(|(_, v)| v)
     };
-    let (end, bytes) = (field("end")?, field("bytes")?);
-    if std::fs::metadata(segment).ok()?.len() != bytes {
-        log::warn!(
-            "arrow_segments: {} is not the size it was closed at; treating it as cut off",
-            segment.display()
-        );
-        return None;
+    let digest = line("xxh64");
+    // The last line, and everything above it as it was when that was written. A
+    // marker from before there was one has neither it nor a digest.
+    match text.strip_suffix('\n')?.rsplit_once("\ncheck=") {
+        Some((_, sum)) => {
+            let checked = &text[..text.len() - "check=\n".len() - sum.len()];
+            if sum != hex(xxh64(&[checked.as_bytes()])) {
+                return None;
+            }
+        }
+        None if digest.is_some() => return None,
+        None => {}
     }
-    // A `last_row` that is there but does not parse is a marker not to believe.
-    let last_row = match text.lines().find(|line| line.starts_with("last_row=")) {
-        Some(_) => Some(field("last_row")?),
-        None => None,
-    };
+    // One that is there but does not parse is a marker not to believe.
+    let last_row = line("last_row").map(str::parse).transpose().ok()?;
     Some(Closed {
-        end: NanoTime::new(end),
+        end: NanoTime::new(line("end")?.parse().ok()?),
+        bytes: line("bytes")?.parse().ok()?,
         last_row: last_row.map(NanoTime::new),
+        digest: digest
+            .map(|v| u64::from_str_radix(v, 16))
+            .transpose()
+            .ok()?,
     })
 }
 
@@ -139,31 +178,36 @@ impl ArrowSegment {
 /// [`segments`](super::ArrowWriteOptions::segments), or one file of it — in the
 /// order they were started.
 ///
-/// A segment that was closed costs a read of its header and marker. One that was
-/// not is read through, its time column decoded, to find its last row. A file
-/// that ends inside its header is left out: its recorder died before it could
-/// say when it started.
+/// A segment that was closed costs a read of its header and marker, so damage to
+/// its rows is for a replay to find. One that was not is read through, its time
+/// column decoded, to find its last row. A file that ends inside its header is
+/// left out: its recorder died before it could say when it started.
 ///
 /// # Errors
 ///
-/// If the path cannot be read, holds no `.arrows` file, or holds one that is not
-/// an Arrow IPC stream or was not written with `segments` (which records nothing
-/// about when it ran: read it with [`arrow_read`](super::arrow_read)).
+/// If the path cannot be read, holds no `.arrows` file, or holds one that is
+/// damaged where it was read, is not an Arrow IPC stream or was not written with
+/// `segments` (which records nothing about when it ran: read it with
+/// [`arrow_read`](super::arrow_read)).
 pub fn arrow_segments(path: impl AsRef<Path>) -> Result<Vec<ArrowSegment>> {
+    list_segments(path.as_ref(), true)
+}
+
+fn list_segments(path: &Path, verify: bool) -> Result<Vec<ArrowSegment>> {
     let mut segments = Vec::new();
-    for file in columnar::input_files(path.as_ref(), EXTENSION, "arrow_segments")?
+    for file in columnar::input_files(path, EXTENSION, "arrow_segments")?
         .into_iter()
         .flatten()
     {
-        segments.extend(read_segment(&file)?);
+        segments.extend(read_segment(&file, verify)?);
     }
     segments.sort_by(|a, b| (a.start, &a.path).cmp(&(b.start, &b.path)));
     Ok(segments)
 }
 
-fn read_segment(path: &Path) -> Result<Option<ArrowSegment>> {
+fn read_segment(path: &Path, verify: bool) -> Result<Option<ArrowSegment>> {
     let marker = read_marker(path);
-    let Some(schema) = open_stream(path, true, marker.is_some(), None)?.schema() else {
+    let Some(schema) = open_stream(path, true, marker.as_ref(), None, verify)?.schema() else {
         return Ok(None);
     };
     let start = schema.metadata().get(START_KEY);
@@ -177,7 +221,7 @@ fn read_segment(path: &Path) -> Result<Option<ArrowSegment>> {
     };
     let (last_row, closed) = match marker {
         Some(marker) => (marker.last_row, Some(marker.end)),
-        None => (scan_last_row(path, &schema, time_column)?, None),
+        None => (scan_last_row(path, &schema, time_column, verify)?, None),
     };
     Ok(Some(ArrowSegment {
         path: path.to_path_buf(),
@@ -189,11 +233,16 @@ fn read_segment(path: &Path) -> Result<Option<ArrowSegment>> {
 }
 
 /// The time of the last whole row in a file, decoding only its time column.
-fn scan_last_row(path: &Path, schema: &Schema, time_column: &str) -> Result<Option<NanoTime>> {
+fn scan_last_row(
+    path: &Path,
+    schema: &Schema,
+    time_column: &str,
+    verify: bool,
+) -> Result<Option<NanoTime>> {
     let context = || format!("arrow_segments: failed to read {}", path.display());
     let column = schema.index_of(time_column).with_context(context)?;
     let mut last = None;
-    for batch in open_stream(path, true, false, Some(vec![column]))? {
+    for batch in open_stream(path, true, None, Some(vec![column]), verify)? {
         let batch = batch.with_context(context)?;
         let times = columnar::column_times(&batch, time_column).with_context(context)?;
         last = times.last().copied().or(last);
@@ -297,8 +346,8 @@ impl<T> Default for CaptureItem<T> {
 /// # Errors
 ///
 /// At wiring, as [`arrow_segments`], or if the capture has no segment that can
-/// be read. A batch that fails to decode, or to deserialize into `T`, aborts the
-/// run with context.
+/// be read. A batch that fails to decode, does not match its checksum, or does
+/// not deserialize into `T` aborts the run with context.
 pub fn arrow_read_capture<T>(
     g: &GraphBuilder,
     path: impl AsRef<Path>,
@@ -309,7 +358,7 @@ where
 {
     const ADAPTER: &str = "arrow_read_capture";
     let path = path.as_ref();
-    let segments = arrow_segments(path)?;
+    let segments = list_segments(path, options.verify)?;
     let Some(first) = segments.first() else {
         anyhow::bail!("{ADAPTER}: no readable segment under {}", path.display());
     };
@@ -332,7 +381,7 @@ where
                 // A segment its marker vouches for is read as a whole file: a
                 // batch cut short in one is damage, not a killed writer.
                 let open = |path: &Path| {
-                    open_stream(path, true, read_marker(path).is_some(), None)
+                    open_stream(path, true, read_marker(path).as_ref(), None, options.verify)
                 };
                 for mut span in spans {
                     yield Ok((span.start, CaptureItem::Started));
