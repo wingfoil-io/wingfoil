@@ -1321,10 +1321,13 @@ fn a_damaged_length_with_batches_after_it_is_an_error_not_a_short_file() {
         }
         std::fs::write(&path, &bytes).unwrap();
         let msg = run_error(&path);
-        assert!(
-            msg.contains("claims more bytes than the file has"),
-            "{name}: {msg}"
-        );
+        // A body length is under the head's checksum, which is looked at before
+        // any of the body is read.
+        let expect = match name {
+            "metadata" => "claims more bytes than the file has",
+            _ => "does not match its checksum",
+        };
+        assert!(msg.contains(expect), "{name}: {msg}");
     }
 }
 
@@ -2736,6 +2739,42 @@ fn a_restart_on_a_clock_that_has_gone_back_is_refused() {
         // Told where to start, a backtest starts there.
         record(RunMode::HistoricalFrom(NanoTime::new(later)), later).unwrap();
     }
+}
+
+/// A closed segment that has lost its tail is an error to a window that reads
+/// it. To one that opens after it ended it is a recording that stopped, which
+/// its marker still says when.
+#[test]
+fn a_window_opens_after_a_closed_segment_that_lost_its_tail() {
+    let root = tmp("window_tail");
+    for run in 1..=2u64 {
+        let rows = [q(OCT_2 + 100 * run, 1.0, run as i64)];
+        record_between(&root, OCT_2 + 100 * run, &rows, OCT_2 + 100 * run + 20);
+    }
+    let last = arrow_segments(&root).unwrap()[1].path.clone();
+    let bytes = std::fs::read(&last).unwrap();
+    std::fs::write(&last, &bytes[..bytes.len() - 16]).unwrap();
+
+    let during = NanoTime::new(OCT_2 + 200);
+    assert!(replay_window(&root, during.., during).is_err());
+    let after = NanoTime::new(OCT_2 + 300);
+    let items = replay_window(&root, after.., after).unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+}
+
+/// One segment copied over another of the same size keeps the other's marker,
+/// which the size cannot tell. When each says it ran can.
+#[test]
+fn a_segment_under_another_segments_marker_is_an_error() {
+    let root = tmp("swapped");
+    for run in 1..=2u64 {
+        let rows = [q(OCT_2 + 100 * run, 1.0, run as i64)];
+        record_between(&root, OCT_2 + 100 * run, &rows, OCT_2 + 100 * run + 20);
+    }
+    let segments = arrow_segments(&root).unwrap();
+    std::fs::copy(&segments[1].path, &segments[0].path).unwrap();
+    let err = format!("{:#}", arrow_segments(&root).unwrap_err());
+    assert!(err.contains("belongs to another file"), "{err}");
 }
 
 /// Nor is it refused for a run that ended before it began, or for one that

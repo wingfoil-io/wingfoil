@@ -217,6 +217,20 @@ where
         target: SinkTarget,
         options: ArrowWriteOptions,
     ) -> Result<Stream<()>> {
+        let wired = self.wire_sink(after, target, options);
+        // A sink that could not be wired is not one: let a corrected call try.
+        if wired.is_err() {
+            self.pushed.borrow_mut().wired = false;
+        }
+        wired
+    }
+
+    fn wire_sink<A: 'static>(
+        &self,
+        after: &Stream<A>,
+        target: SinkTarget,
+        options: ArrowWriteOptions,
+    ) -> Result<Stream<()>> {
         let ipc = options.compression.ipc_options()?;
         columnar::wire_tap_sink::<T, A, IpcFile>(
             self,

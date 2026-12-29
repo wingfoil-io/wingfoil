@@ -357,26 +357,25 @@ impl Messages {
         } else {
             None
         };
+        // Before the body is read: a head that does not match says nothing
+        // true about how long its body is, and that could be the rest of the file.
+        if sums.as_ref().is_some_and(|sums| !sums.head) {
+            return Err(damaged("does not match its checksum".to_owned()));
+        }
         let body_len = message.bodyLength();
         let mut body = Vec::new();
         let whole = match u64::try_from(body_len) {
             Ok(n) => self.read(n, &mut body).map_err(io)?,
             Err(_) => return Err(damaged(format!("has a body length of {body_len}"))),
         };
-        let head_is_sound = sums.as_ref().is_none_or(|sums| sums.head);
-        if !whole && head_is_sound {
+        if !whole {
             return Err(Stop::Cut {
                 why: format!("its body would be {body_len} bytes"),
                 certain: sums.is_some(),
             });
         }
-        if !whole {
-            return Err(damaged(
-                "claims more bytes than the file has, and does not match its checksum".to_owned(),
-            ));
-        }
         if let Some(sums) = sums
-            && !(sums.head && sums.body == hex(xxh64(&[&body])).as_bytes())
+            && sums.body != hex(xxh64(&[&body])).as_bytes()
         {
             return Err(damaged("does not match its checksum".to_owned()));
         }

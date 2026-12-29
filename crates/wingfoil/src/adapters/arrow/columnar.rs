@@ -655,7 +655,7 @@ where
             if let Some(path) = path
                 && let Some(previous) = SegmentNames::of(&path)?.previous()?
             {
-                capture::check_clock(&previous, start).context(self.adapter)?;
+                capture::check_clock(&previous).context(self.adapter)?;
             }
         }
         self.begin_segment(start);

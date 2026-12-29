@@ -87,17 +87,17 @@ fn marker_path(segment: &Path) -> PathBuf {
     segment.with_file_name(format!("_{name}.closed"))
 }
 
-/// Refuse to start a run at `start` after `previous`, the segment last created
-/// where it is about to write, if that one says the clock was later than it is
-/// now. The two would overlap, which on replay is two recorders at once, and the
-/// time to find that out is before recording on top of it.
+/// Refuse to start a run after `previous`, the segment last created where it is
+/// about to write, if that one was still being written later than it is now: the
+/// clock has gone back, and what is recorded from here would be timed before
+/// what is already there.
 ///
-/// A segment that was closed says when its recorder stopped, and a new one
-/// cannot have started before that. One that was not may belong to a recorder
-/// still running beside this one, whose rows are rightly later than `start`; only
-/// a row later than *now* convicts the clock. A segment that cannot be read is
-/// no reason not to record.
-pub(super) fn check_clock(previous: &Path, start: NanoTime) -> Result<()> {
+/// It is held against the clock as it reads now and not against this run's
+/// start, for a closed segment and an open one alike. Another recorder may run
+/// beside this one, or have stopped since this run began, and its rows are
+/// rightly later than that start; only a time later than *now* convicts the
+/// clock. A segment that cannot be read is no reason not to record.
+pub(super) fn check_clock(previous: &Path) -> Result<()> {
     let segment = match read_segment(previous, true) {
         Ok(Some(segment)) => segment,
         Ok(None) => return Ok(()),
@@ -109,10 +109,10 @@ pub(super) fn check_clock(previous: &Path, start: NanoTime) -> Result<()> {
             return Ok(());
         }
     };
-    let (ran_to, now) = match segment.closed {
-        Some(end) => (end, start),
-        None => (segment.end(), NanoTime::now()),
-    };
+    // Against the clock as it reads now, not this run's start: a recorder that
+    // was running beside this one may have stopped since, and that is a
+    // handover, which replays as one.
+    let (ran_to, now) = (segment.end(), NanoTime::now());
     anyhow::ensure!(
         ran_to <= now,
         "the clock has gone back: {} was still being written at {ran_to}, {:?} later than it is \
@@ -141,14 +141,7 @@ pub(super) struct Closed {
 /// An error if the segment is not the size its marker gives. That is not a
 /// recorder cut off, which leaves no marker: rows that were written are gone.
 pub(super) fn read_marker(segment: &Path) -> Result<Option<Closed>> {
-    let Ok(text) = std::fs::read(marker_path(segment)) else {
-        return Ok(None);
-    };
-    let Some(closed) = parse_marker(&text) else {
-        log::warn!(
-            "arrow: {} has a damaged marker; treating it as cut off",
-            segment.display()
-        );
+    let Some(closed) = marker_of(segment) else {
         return Ok(None);
     };
     let Ok(file) = std::fs::metadata(segment) else {
@@ -164,6 +157,19 @@ pub(super) fn read_marker(segment: &Path) -> Result<Option<Closed>> {
         marker_path(segment).display()
     );
     Ok(Some(closed))
+}
+
+/// What `segment`'s marker says, whatever has become of the segment since.
+fn marker_of(segment: &Path) -> Option<Closed> {
+    let text = std::fs::read(marker_path(segment)).ok()?;
+    let closed = parse_marker(&text);
+    if closed.is_none() {
+        log::warn!(
+            "arrow: {} has a damaged marker; treating it as cut off",
+            segment.display()
+        );
+    }
+    closed
 }
 
 fn parse_marker(text: &[u8]) -> Option<Closed> {
@@ -293,7 +299,8 @@ fn list_segments(path: &Path, window: &Window, verify: bool) -> Result<Vec<Arrow
         }
     }
     for (file, e) in damaged {
-        let closed = read_marker(file).ok().flatten();
+        // Its size aside: a marker that is whole still says when it ended.
+        let closed = marker_of(file);
         let closed = closed.filter(|closed| window.opens_after(closed.end));
         if closed.is_none() && !window.excludes(file, &segments) {
             return Err(e);
@@ -431,6 +438,16 @@ fn read_segment(path: &Path, verify: bool) -> Result<Option<ArrowSegment>> {
     let Some(header) = read_header(path, marker.as_ref(), verify)? else {
         return Ok(None);
     };
+    if let Some(marker) = &marker {
+        anyhow::ensure!(
+            header.start <= marker.end,
+            "arrow_segments: {} says it started at {} and its marker that it was closed at {}; \
+             one of them belongs to another file",
+            path.display(),
+            header.start,
+            marker.end
+        );
+    }
     let (last_row, closed, rolled) = match marker {
         Some(marker) => (marker.last_row, Some(marker.end), marker.rolled),
         None => (
@@ -907,7 +924,9 @@ mod tests {
             n: u64,
         }
         let path = std::env::temp_dir().join(format!("wf_clock_{}.arrows", std::process::id()));
-        let row = NanoTime::now();
+        let now = u64::from(NanoTime::now());
+        // An hour ahead of the clock, as a run before the clock went back.
+        let row = NanoTime::new(now + 3_600_000_000_000);
         let g = GraphBuilder::new();
         let options = ArrowWriteOptions {
             segments: true,
@@ -921,12 +940,31 @@ mod tests {
             .run(RunMode::HistoricalFrom(row), RunFor::Forever)
             .unwrap();
         let segment = path.with_extension("000001.arrows");
-        let started = NanoTime::new(u64::from(row) - 1);
-        let err = check_clock(&segment, started).unwrap_err().to_string();
+        // Closed or cut off, it was written later than it is now.
+        let err = check_clock(&segment).unwrap_err().to_string();
         assert!(err.contains("the clock has gone back"), "{err}");
-        assert!(check_clock(&segment, row).is_ok());
         std::fs::remove_file(marker_path(&segment)).unwrap();
-        assert!(check_clock(&segment, started).is_ok());
+        assert!(check_clock(&segment).is_err());
+        std::fs::remove_file(&segment).unwrap();
+
+        // One that ended a moment ago is a recorder that ran beside this one,
+        // however long before that this run started.
+        let g = GraphBuilder::new();
+        let options = ArrowWriteOptions {
+            segments: true,
+            ..Default::default()
+        };
+        let row = NanoTime::new(now);
+        let _sink = g
+            .replay([(N::default(), row)])
+            .arrow_write_with_options(&path, options)
+            .unwrap();
+        g.build()
+            .run(RunMode::HistoricalFrom(row), RunFor::Forever)
+            .unwrap();
+        assert!(check_clock(&segment).is_ok());
+        std::fs::remove_file(marker_path(&segment)).unwrap();
+        assert!(check_clock(&segment).is_ok());
         std::fs::remove_file(&segment).unwrap();
     }
 

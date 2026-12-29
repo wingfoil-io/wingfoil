@@ -214,9 +214,9 @@ Both `Default`s are pinned by unit tests in `arrow/mod.rs`.
   happens, leaves the same thing. Pinned by
   `a_gap_left_by_a_missing_file_is_not_a_clean_stop`.
 - **In real time `begin_run` checks the clock against the last segment**
-  (`check_clock`) before creating anything. A closed one is compared with this
-  run's start, an open one with *now*, because it may belong to a recorder
-  running alongside. Not in a backtest, whose start is an argument and not a
+  (`check_clock`) before creating anything. Closed or open, its end is compared with *now* and not with this
+  run's start: a recorder running alongside, or one that stopped after this run
+  began, is a handover and not a clock gone back. Not in a backtest, whose start is an argument and not a
   clock. A previous segment that cannot be read is a warning: a recorder must be
   able to start. Pinned by `a_restart_on_a_clock_that_has_gone_back_is_refused`,
   `a_restart_goes_ahead_of_what_the_last_run_left` and

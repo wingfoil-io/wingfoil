@@ -299,7 +299,7 @@
 //!
 //! | File | A change is |
 //! |---|---|
-//! | a closed segment | an error, wherever it is. A segment that is no longer the length it was closed at is the exception: that is what a power cut leaves, so its marker is disbelieved, with a warning, and it reads as the next row |
+//! | a closed segment | an error, wherever it is. One that is no longer the length it was closed at is an error before any row is read: see [below](self#after-a-file-is-damaged-or-lost) |
 //! | one with no marker: killed, still being written, or written without [`segments`](ArrowWriteOptions::segments) | an error, or the loss of batches at the *end* of the file, with a warning, where it looks like a file cut short |
 //!
 //! In the second row, what looks cut short is a file that has lost its tail, and
