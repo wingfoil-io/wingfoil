@@ -20,7 +20,20 @@ build-backend = "maturin"
 # `pypi-publish.yml` fails the release rather than let it happen again.
 name = "wingfoil"
 dynamic = ["version"]
-description = "Python bindings for wingfoil (the Op-pattern stream processing engine)"
+description = "Stream processing engine for electronic trading: wire a graph once, backtest it over history, run it live unchanged. Rust core, Python API."
+# PyPI search and the project sidebar read these; nothing else does.
+keywords = [
+    "trading",
+    "algorithmic-trading",
+    "backtesting",
+    "hft",
+    "low-latency",
+    "stream-processing",
+    "dataflow",
+    "market-data",
+    "event-driven",
+    "time-series",
+]
 readme = "README.md"
 # 3.9, not 3.8: 3.8 reached end of life in October 2024, and the floor is now
 # structural as well as a policy — the extension is built against CPython's
@@ -53,7 +66,19 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Topic :: Office/Business :: Financial :: Investment",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Software Development :: Libraries",
 ]
+
+[project.urls]
+Homepage = "https://www.wingfoil.io/"
+Documentation = "https://wingfoil.readthedocs.io/en/latest/"
+Repository = "https://github.com/wingfoil-io/wingfoil"
+Changelog = "https://github.com/wingfoil-io/wingfoil/tree/main/docs/release-notes"
+Issues = "https://github.com/wingfoil-io/wingfoil/issues"
 
 [project.optional-dependencies]
 dev = ["maturin>=1.4,<2.0", "pytest>=7"]

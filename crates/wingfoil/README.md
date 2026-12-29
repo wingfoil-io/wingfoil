@@ -29,6 +29,29 @@ GraphBuilder::new()
 can be one chain; it builds the graph either way. Hold the builder and the
 streams in bindings when you branch or want to read values back after the run.
 
+## Coming from 8.x or earlier
+
+**This is the 9.x engine, and it is a different API.** Wingfoil 9.0 replaced the
+original `MutableNode` engine outright — there is no compatibility layer, so
+code, tutorials and answers written for wingfoil 0.x through 8.x do not compile
+against this crate. If an example uses any name in the left-hand column, it
+predates 9.0:
+
+| 8.x and earlier | 9.x |
+|---|---|
+| `#[node(..)] impl MutableNode for T` | `#[op(build = name)] impl Op for T` |
+| `fn cycle(&mut self, state: &mut GraphState) -> Result<bool>` | `fn cycle(cfg, state, input, ctx) -> Result<Tick<Out>>` |
+| `Ok(true)` / `Ok(false)` | `Tick::Value(v)` / `Tick::Quiet` (and `Tick::Silent(v)`) |
+| `self.upstream.peek_value()` | `input.0` — typed inputs, passed in per cycle |
+| `ticker(d)`, `constant(v)` — free functions | `g.ticker(d)`, `g.constant(v)` — on a `GraphBuilder` |
+| `Rc<dyn Stream<T>>` | `Stream<T>` |
+| `node.run(mode, run_for)` | `g.build()` then `runner.run(mode, run_for)` |
+| `node.peek_value()` | `runner.value(&stream)` |
+| `StreamOperators` | `StreamOps`, `SourceOps` |
+
+`RunMode`, `RunFor` and `NanoTime` kept their shape. The full list, with the
+reasoning, is the [migration guide](https://github.com/wingfoil-io/wingfoil/blob/main/docs/migration.md).
+
 ## Execution tiers
 
 **Nitro** is the tier system: one wiring function wrapped in
