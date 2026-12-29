@@ -20,6 +20,16 @@
 //! Swap `RunMode::HistoricalFrom` for `RunMode::RealTime` and the same graph
 //! runs against the wall clock — that is the point of the two run modes.
 //!
+//! # Coming from 8.x or earlier
+//!
+//! **This is the 9.x engine, and it is a different API.** Wingfoil 9.0 replaced
+//! the original `MutableNode` / `#[node]` engine outright, with no
+//! compatibility layer, so code written for 0.x through 8.x does not compile
+//! against this crate. The [migration guide] maps every old name to its
+//! replacement.
+//!
+//! [migration guide]: https://github.com/wingfoil-io/wingfoil/blob/main/docs/migration.md
+//!
 //! # The idea: node semantics as a function, not an object
 //!
 //! An [`Op`](op::Op) defines what a node *does* as a pure associated
