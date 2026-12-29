@@ -510,6 +510,20 @@ for row in rows {
 sender.close();   // the historical receiver needs the end-of-stream
 ```
 
+**A file is input, and it can be damaged.** What every file reader owes its
+caller, learned on `arrow` (`arrow/message.rs`, `tests/arrow_integrity.rs`):
+
+- **Hold a length against the bytes the file has before using it.** A decoder
+  that allocates what a header claims aborts the process, which no
+  `catch_unwind` stops. One that panics is only an error because
+  `produce_async` makes it one, and that error does not name the file.
+- **Say what the format cannot tell you.** If it has no checksum a flipped bit
+  is another value. Add one where the format has room for it, check it before
+  the rows it covers go out, and document exactly what is and is not covered.
+- **Test it by flipping bits**, seeded, on a thread with a time limit: every read
+  is an error or the original rows, never a hang. Reading a file while it is
+  being written is the other half, and must give no false alarm.
+
 ### Background thread over the channel (sync streaming client — realtime)
 
 **Use [`source_at_start`], not `g.channel()` + a wiring-time spawn.** A live
@@ -606,7 +620,11 @@ aborts the run. Pass `Some(n)` as `buffer_size` when a producer needs
 back-pressure — since register B5 this **is** applied in historical mode too
 (the producer paces itself against the graph's incremental drain via a
 per-group semaphore), giving legacy's bounded-memory pipelined replay; `None`
-is the unbounded default. There is a single `produce_async` — the earlier
+is the unbounded default. A panic in the producer, a client library's included,
+ends the run with an error; a thread you start yourself under `source_at_start`
+gets no such help, and one that dies without `close()` or `send_error` leaves a
+historical run waiting for ever, because the source keeps a sender of its own.
+There is a single `produce_async` — the earlier
 `produce_async_bounded` split was unified back to legacy's one signature.
 
 **Runtime ownership — the graph owns the runtime; pass no `&Handle`.** The
