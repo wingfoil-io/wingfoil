@@ -14,7 +14,7 @@ it — the lift included — is a **minor** release (§10).
 ## 1. What the execution layer needs
 
 **Where the code is.** The execution layer is not in this repository. It is
-built and tested out of tree, in a private repository, and every file and
+built and tested out of tree, and every file and
 type this document names from it — `order.rs`, `fixed.rs`, `position.rs`,
 `kill_switch.rs`, `fix.rs`, `exec_id::Inline`, `Switch`, `Measure`, `oms`,
 `testing::FixVenue` — is there, not on `main` or in any open PR here. Until
@@ -61,7 +61,7 @@ rides on every market-data message for two atomic increments, and
 - It cannot be demuxed on without hashing two strings.
 - It cannot say that two venues' names are one contract.
 
-An options desk meets all three with a 32-byte `Copy` contract spec that
+A desk with its own contract types meets all three with a 32-byte `Copy` contract spec that
 carries the contract's economics in the value; `InstrumentId` then appears
 only inside the venue adapter and dies at its boundary.
 
@@ -446,7 +446,7 @@ is useful to `market` on its own.
 
 - **Instruments that appear mid-run.** The registry is frozen before the
   run (§2), so an instrument first seen after it starts is refused. That
-  rules out real cases — an options venue listing new strikes or expiries
+  rules out real cases — a venue listing new contracts
   intraday, a new future rolled in — which today need a restart to trade.
   The likely answer is an epoch: a new frozen `Instruments` swapped in at a
   cycle boundary, keys stable across it. Not designed until a venue in the
