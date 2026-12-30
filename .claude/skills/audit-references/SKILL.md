@@ -34,9 +34,8 @@ bare clone in the directory you give it, because a cloud checkout is shallow
 and its `git log` silently misses history. A second run reuses the clone and
 the downloaded JSON; delete the directory to refresh.
 
-For a word with an everyday meaning ("options"), run it separately with the
-domain phrases (`options? (desk|venue|chain|market|spec)|\bstrikes?\b|\bperps?\b`)
-and discard the generic hits by reading them.
+For a word that also has an everyday meaning, run it separately inside its
+domain phrases (`term (phrase1|phrase2)`) and discard the generic hits by reading them.
 
 ## 2. Follow up
 

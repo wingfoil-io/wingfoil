@@ -3,7 +3,7 @@
 //!
 //! `cargo run -p wingfoil --example execution_order_edge --features execution`
 //!
-//! Nothing here knows what an option or a perpetual is. The instrument is any
+//! Nothing here knows what a future or a perpetual is. The instrument is any
 //! `Copy + Default` value — here an equity ticker — and the constructors,
 //! `validate`, the inert defaults and the epoch-carrying ids work the same
 //! for it as for anything else.

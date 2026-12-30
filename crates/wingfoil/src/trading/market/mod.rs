@@ -2220,7 +2220,7 @@ mod tests {
         assert_eq!(amt("1.5") + amt("-2"), amt("-0.5"));
         assert_eq!((amt("1") - amt("3")).abs(), amt("2"));
 
-        // Ten contracts at a premium of 0.05 is half a unit, exactly.
+        // Ten contracts at a price of 0.05 is half a unit, exactly.
         assert_eq!(Amount::of(qty("10"), px("0.05")), Some(amt("0.5")));
         assert_eq!(Amount::of(qty("-10"), px("0.05")), Some(amt("-0.5")));
         // An index future at fifty a point: two contracts are a hundred units

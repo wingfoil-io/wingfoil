@@ -14,7 +14,7 @@ the rules.
 - **Nothing here knows a venue or an asset class.** It builds on `market` and
   the engine and nothing else. A venue's limits, fees or id format are
   constants in its integration, built with this module's constructors; a
-  type that needs a contract spec, a greek or a venue's constant is not
+  type that needs a contract spec, a risk model or a venue's constant is not
   ready to live here — make it generic first (a type parameter, a trait, a
   value passed in). The prose follows the same rule: say "the venue", "this
   edge", "the base currency".

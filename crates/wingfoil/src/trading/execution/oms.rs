@@ -2161,7 +2161,7 @@ impl<I: Instrument> Oms<I> {
 
         for (&key, &wants) in keys.iter().zip(&wanting) {
             // An instrument with nothing working and nothing wanted holds no
-            // state, and options expire: without this the map grows for the
+            // state, and contracts expire: without this the map grows for the
             // life of the process.
             let entry = &self.entries[&key];
             if !wants
@@ -2787,12 +2787,12 @@ mod tests {
     use crate::trading::execution::exec_id::{ExecId, VenueId};
     use crate::trading::execution::order::Liquidity;
 
-    /// A test instrument: calls by strike, and a perpetual. Ordered as an
-    /// options spec is — every call before the perp — so a stated walk is
+    /// A test instrument: dated contracts by price, and a perpetual, every
+    /// dated contract ordered before the perp, so a stated walk is
     /// the one this module's callers see.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
     enum Inst {
-        Call(Px),
+        Dated(Px),
         #[default]
         Perp,
     }
@@ -2921,8 +2921,8 @@ mod tests {
 
     /// A contract to quote, and a second one so that "every instrument" means
     /// more than one.
-    fn call(strike: &str) -> Inst {
-        Inst::Call(px(strike))
+    fn dated(price: &str) -> Inst {
+        Inst::Dated(px(price))
     }
 
     /// The hedge leg: an instrument with at most one side live, which is the
@@ -3082,13 +3082,13 @@ mod tests {
         })
     }
 
-    /// An OMS with one working bid on `call("60000")` at 0.05 × 10, and the
+    /// An OMS with one working bid on `dated("60000")` at 0.05 × 10, and the
     /// id it is working under — the starting point most cases below share.
     fn with_a_working_bid() -> (Oms, ClientOrderId) {
         let mut oms = oms();
         let requests = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let id = match requests.as_slice() {
             [Request::Place(order)] => order.id,
@@ -3096,7 +3096,7 @@ mod tests {
         };
         oms.apply(&[ack(id)]);
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Working(_)
         ));
         (oms, id)
@@ -3110,7 +3110,7 @@ mod tests {
         let requests = oms.diff(
             now(1_000),
             &[want(
-                call("60000"),
+                dated("60000"),
                 Some(at("0.05", "10")),
                 Some(at("0.06", "10")),
             )],
@@ -3130,7 +3130,7 @@ mod tests {
             );
             assert_eq!(order.created, now(1_000), "engine time, not the wall clock");
         }
-        assert!(oms.slot(&call("60000"), Side::Bid).in_flight());
+        assert!(oms.slot(&dated("60000"), Side::Bid).in_flight());
     }
 
     /// The second invariant. Re-deciding the same level every tick is what
@@ -3140,7 +3140,7 @@ mod tests {
         let (mut oms, _) = with_a_working_bid();
         let again = oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         assert!(again.is_empty(), "{again:?}");
     }
@@ -3154,13 +3154,13 @@ mod tests {
 
         let amended = oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.04", "10")), None)],
+            &[want(dated("60000"), Some(at("0.04", "10")), None)],
         );
         assert_eq!(
             amended.as_slice(),
             [Request::Amend(Amend {
                 order: id,
-                instrument: call("60000"),
+                instrument: dated("60000"),
                 price: px("0.04"),
                 qty: qty("10"),
                 trigger: None,
@@ -3171,7 +3171,7 @@ mod tests {
         for (tick, price) in [(1_200, "0.03"), (1_300, "0.02"), (1_400, "0.01")] {
             let quiet = oms.diff(
                 now(tick),
-                &[want(call("60000"), Some(at(price, "10")), None)],
+                &[want(dated("60000"), Some(at(price, "10")), None)],
             );
             assert!(quiet.is_empty(), "amended again at {price}: {quiet:?}");
         }
@@ -3179,19 +3179,19 @@ mod tests {
         // The ack lands, and the next tick asks for the level the strategy
         // wants *now* — not the one it wanted when the amend went out.
         oms.apply(&[ack(id)]);
-        let Slot::Working(resting) = oms.slot(&call("60000"), Side::Bid) else {
+        let Slot::Working(resting) = oms.slot(&dated("60000"), Side::Bid) else {
             panic!("the ack makes it working again")
         };
         assert_eq!((resting.price, resting.remaining), (px("0.04"), qty("10")));
         let caught_up = oms.diff(
             now(1_500),
-            &[want(call("60000"), Some(at("0.01", "10")), None)],
+            &[want(dated("60000"), Some(at("0.01", "10")), None)],
         );
         assert_eq!(
             caught_up.as_slice(),
             [Request::Amend(Amend {
                 order: id,
-                instrument: call("60000"),
+                instrument: dated("60000"),
                 price: px("0.01"),
                 qty: qty("10"),
                 trigger: None,
@@ -3210,16 +3210,16 @@ mod tests {
         let mut oms = oms();
         let requests = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let Some(Request::Place(order)) = requests.first() else {
             panic!("expected a place")
         };
 
         oms.apply(&[reject(order.id, RejectReason::PostOnlyWouldCross)]);
-        assert_eq!(oms.slot(&call("60000"), Side::Bid), Slot::Idle);
+        assert_eq!(oms.slot(&dated("60000"), Side::Bid), Slot::Idle);
 
-        let mut decided = want(call("60000"), Some(at("0.04", "10")), None);
+        let mut decided = want(dated("60000"), Some(at("0.04", "10")), None);
         decided.as_of = now(1_100);
         let again = oms.diff(now(1_100), &[decided]);
         let [Request::Place(retry)] = again.as_slice() else {
@@ -3237,11 +3237,11 @@ mod tests {
         let (mut oms, id) = with_a_working_bid();
         oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.04", "10")), None)],
+            &[want(dated("60000"), Some(at("0.04", "10")), None)],
         );
 
         oms.apply(&[reject(id, RejectReason::PostOnlyWouldCross)]);
-        let Slot::Working(resting) = oms.slot(&call("60000"), Side::Bid) else {
+        let Slot::Working(resting) = oms.slot(&dated("60000"), Side::Bid) else {
             panic!("still resting at the old level")
         };
         assert_eq!(resting.price, px("0.05"));
@@ -3256,12 +3256,12 @@ mod tests {
         }
         let again = oms.diff(
             now(1_300),
-            &[want(call("60000"), Some(at("0.04", "10")), None)],
+            &[want(dated("60000"), Some(at("0.04", "10")), None)],
         );
         assert!(again.is_empty(), "the decision restated: {again:?}");
 
         // A fresh decision asks afresh.
-        let mut fresh = want(call("60000"), Some(at("0.04", "10")), None);
+        let mut fresh = want(dated("60000"), Some(at("0.04", "10")), None);
         fresh.as_of = now(1_400);
         let amended = oms.diff(now(1_400), &[fresh]);
         assert!(
@@ -3280,20 +3280,20 @@ mod tests {
     #[test]
     fn a_rate_limited_cancel_leaves_the_order_working_and_the_next_diff_amends_it() {
         let (mut oms, id) = with_a_working_bid();
-        let pulled = oms.diff(now(1_100), &[want(call("60000"), None, None)]);
+        let pulled = oms.diff(now(1_100), &[want(dated("60000"), None, None)]);
         assert_eq!(pulled.as_slice(), [Request::Cancel(id)]);
         oms.apply(&[reject(id, RejectReason::RateLimited)]);
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Working(_)
         ));
-        let mut again = want(call("60000"), Some(at("0.04", "10")), None);
+        let mut again = want(dated("60000"), Some(at("0.04", "10")), None);
         again.as_of = now(1_200);
         let amended = oms.diff(now(1_200), &[again]);
         assert!(
             matches!(
                 amended.as_slice(),
-                [Request::Amend(amend)] if amend.order == id && amend.instrument == call("60000")
+                [Request::Amend(amend)] if amend.order == id && amend.instrument == dated("60000")
             ),
             "{amended:?}"
         );
@@ -3306,10 +3306,10 @@ mod tests {
         let (mut oms, id) = with_a_working_bid();
         oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.04", "10")), None)],
+            &[want(dated("60000"), Some(at("0.04", "10")), None)],
         );
         oms.apply(&[reject(id, RejectReason::UnknownOrder)]);
-        assert_eq!(oms.slot(&call("60000"), Side::Bid), Slot::Idle);
+        assert_eq!(oms.slot(&dated("60000"), Side::Bid), Slot::Idle);
     }
 
     /// A partial leaves the order working and short; a fill that takes what is
@@ -3319,13 +3319,13 @@ mod tests {
         let (mut oms, id) = with_a_working_bid();
 
         oms.apply(&[fill(id, "3", "7")]);
-        let Slot::Working(resting) = oms.slot(&call("60000"), Side::Bid) else {
+        let Slot::Working(resting) = oms.slot(&dated("60000"), Side::Bid) else {
             panic!("a partial leaves it working")
         };
         assert_eq!((resting.qty, resting.remaining), (qty("10"), qty("7")));
 
         oms.apply(&[fill(id, "7", "0")]);
-        assert_eq!(oms.slot(&call("60000"), Side::Bid), Slot::Idle);
+        assert_eq!(oms.slot(&dated("60000"), Side::Bid), Slot::Idle);
     }
 
     /// A fill that lands before the ack has already lowered what shows. The
@@ -3339,7 +3339,7 @@ mod tests {
         let mut oms = oms();
         let requests = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let [Request::Place(order)] = requests.as_slice() else {
             panic!("one place")
@@ -3347,14 +3347,14 @@ mod tests {
         let id = order.id;
         oms.apply(&[fill(id, "3", "7")]);
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Pending(_)
         ));
 
         let mut late = ack(id).into_ack();
         late.remaining = Some(qty("10"));
         oms.apply(&[Report::Ack(late)]);
-        let Slot::Working(resting) = oms.slot(&call("60000"), Side::Bid) else {
+        let Slot::Working(resting) = oms.slot(&dated("60000"), Side::Bid) else {
             panic!("acked")
         };
         assert_eq!(resting.remaining, qty("7"), "the fill stands");
@@ -3362,7 +3362,7 @@ mod tests {
         assert!(
             oms.diff(
                 now(1_100),
-                &[want(call("60000"), Some(at("0.05", "7")), None)]
+                &[want(dated("60000"), Some(at("0.05", "7")), None)]
             )
             .is_empty(),
             "seven showing, seven wanted"
@@ -3374,7 +3374,7 @@ mod tests {
         let mut oms = Oms::new(config());
         let requests = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "7")), None)],
+            &[want(dated("60000"), Some(at("0.05", "7")), None)],
         );
         let [Request::Place(order)] = requests.as_slice() else {
             panic!("one place")
@@ -3382,7 +3382,7 @@ mod tests {
         let mut rounded = ack(order.id).into_ack();
         rounded.remaining = Some(qty("10"));
         oms.apply(&[Report::Ack(rounded)]);
-        let Slot::Working(resting) = oms.slot(&call("60000"), Side::Bid) else {
+        let Slot::Working(resting) = oms.slot(&dated("60000"), Side::Bid) else {
             panic!("acked")
         };
         assert_eq!(resting.remaining, qty("10"), "the venue's lot");
@@ -3393,7 +3393,7 @@ mod tests {
         let mut oms = Oms::new(config());
         let requests = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let [Request::Place(order)] = requests.as_slice() else {
             panic!("one place")
@@ -3403,7 +3403,7 @@ mod tests {
         let mut trimmed = ack(id).into_ack();
         trimmed.remaining = Some(qty("6"));
         oms.apply(&[Report::Ack(trimmed)]);
-        let Slot::Working(resting) = oms.slot(&call("60000"), Side::Bid) else {
+        let Slot::Working(resting) = oms.slot(&dated("60000"), Side::Bid) else {
             panic!("acked")
         };
         assert_eq!(resting.remaining, qty("6"));
@@ -3422,7 +3422,7 @@ mod tests {
             let (mut oms, id) = with_a_working_bid();
             let requests = oms.diff(
                 now(1_100),
-                &[want(call("60000"), Some(at("0.05", "12")), None)],
+                &[want(dated("60000"), Some(at("0.05", "12")), None)],
             );
             assert!(
                 matches!(requests.as_slice(), [Request::Amend(_)]),
@@ -3432,7 +3432,7 @@ mod tests {
             let mut late = ack(id).into_ack();
             late.remaining = stated.map(qty);
             oms.apply(&[Report::Ack(late)]);
-            let Slot::Working(resting) = oms.slot(&call("60000"), Side::Bid) else {
+            let Slot::Working(resting) = oms.slot(&dated("60000"), Side::Bid) else {
                 panic!("acked")
             };
             assert_eq!(
@@ -3444,7 +3444,7 @@ mod tests {
             assert!(
                 oms.diff(
                     now(1_200),
-                    &[want(call("60000"), Some(at("0.05", "8")), None)]
+                    &[want(dated("60000"), Some(at("0.05", "8")), None)]
                 )
                 .is_empty(),
                 "eight showing, eight wanted: {stated:?}"
@@ -3461,7 +3461,7 @@ mod tests {
         let (mut oms, id) = with_a_working_bid();
         let requests = oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.05", "3")), None)],
+            &[want(dated("60000"), Some(at("0.05", "3")), None)],
         );
         assert!(
             matches!(requests.as_slice(), [Request::Amend(_)]),
@@ -3469,10 +3469,10 @@ mod tests {
         );
         oms.apply(&[fill(id, "5", "5")]);
         oms.apply(&[ack(id)]);
-        assert_eq!(oms.slot(&call("60000"), Side::Bid), Slot::Idle);
+        assert_eq!(oms.slot(&dated("60000"), Side::Bid), Slot::Idle);
         let requests = oms.diff(
             now(1_200),
-            &[want(call("60000"), Some(at("0.05", "3")), None)],
+            &[want(dated("60000"), Some(at("0.05", "3")), None)],
         );
         assert!(
             matches!(requests.as_slice(), [Request::Place(_)]),
@@ -3482,12 +3482,12 @@ mod tests {
         let (mut oms, id) = with_a_working_bid();
         oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.05", "7")), None)],
+            &[want(dated("60000"), Some(at("0.05", "7")), None)],
         );
         let mut rounded = ack(id).into_ack();
         rounded.remaining = Some(qty("10"));
         oms.apply(&[Report::Ack(rounded)]);
-        let Slot::Working(resting) = oms.slot(&call("60000"), Side::Bid) else {
+        let Slot::Working(resting) = oms.slot(&dated("60000"), Side::Bid) else {
             panic!("acked")
         };
         assert_eq!(resting.remaining, qty("10"), "the venue's lot, up");
@@ -3499,9 +3499,9 @@ mod tests {
     #[test]
     fn a_future_dated_desired_does_not_outrank_one_dated_now() {
         let mut oms = oms();
-        let believed = want(call("60000"), Some(at("0.04", "10")), None);
+        let believed = want(dated("60000"), Some(at("0.04", "10")), None);
         let from_the_future = Desired::quote(
-            call("60000"),
+            dated("60000"),
             now(5_000),
             Some(at("0.05", "10")).into(),
             None.into(),
@@ -3524,7 +3524,7 @@ mod tests {
         let mut oms = oms();
         let far = now(u64::MAX / 2);
         assert!(
-            oms.diff(far, &[want(call("60000"), Some(at("0.05", "10")), None)])
+            oms.diff(far, &[want(dated("60000"), Some(at("0.05", "10")), None)])
                 .is_empty(),
             "stale on arrival: nothing wanted"
         );
@@ -3537,7 +3537,7 @@ mod tests {
 
         let mut oms = Oms::new(config());
         let from_the_future = Desired::quote(
-            call("60000"),
+            dated("60000"),
             now(2_000),
             Some(at("0.05", "10")).into(),
             None.into(),
@@ -3548,7 +3548,7 @@ mod tests {
         // Taken as decided at 1_000: a decision dated 1_500 supersedes it,
         // which one left dated 2_000 would have refused.
         let later = Desired::quote(
-            call("60000"),
+            dated("60000"),
             now(1_500),
             Some(at("0.05", "4")).into(),
             None.into(),
@@ -3573,13 +3573,13 @@ mod tests {
         oms.apply(&[fill(id, "3", "7")]);
         let requests = oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         assert_eq!(
             requests.as_slice(),
             [Request::Amend(Amend {
                 order: id,
-                instrument: call("60000"),
+                instrument: dated("60000"),
                 price: px("0.05"),
                 qty: qty("10"),
                 trigger: None,
@@ -3593,12 +3593,12 @@ mod tests {
     #[test]
     fn an_empty_desired_cancels_what_is_working() {
         let (mut oms, id) = with_a_working_bid();
-        let requests = oms.diff(now(1_100), &[Desired::nothing(call("60000"), now(1_100))]);
+        let requests = oms.diff(now(1_100), &[Desired::nothing(dated("60000"), now(1_100))]);
         assert_eq!(requests.as_slice(), [Request::Cancel(id)]);
-        assert!(oms.slot(&call("60000"), Side::Bid).in_flight());
+        assert!(oms.slot(&dated("60000"), Side::Bid).in_flight());
 
         oms.apply(&[cancelled(id)]);
-        assert_eq!(oms.slot(&call("60000"), Side::Bid), Slot::Idle);
+        assert_eq!(oms.slot(&dated("60000"), Side::Bid), Slot::Idle);
     }
 
     /// Absence cannot mean withdrawal — the quoter's contracts and the
@@ -3610,7 +3610,7 @@ mod tests {
         let placed = oms.diff(
             now(1_000),
             &[
-                want(call("60000"), Some(at("0.05", "10")), None),
+                want(dated("60000"), Some(at("0.05", "10")), None),
                 want(perp(), None, Some(at("61000", "1"))),
             ],
         );
@@ -3626,8 +3626,8 @@ mod tests {
         let hedge_only = oms.diff(now(1_100), &[want(perp(), None, Some(at("61000", "1")))]);
         assert!(hedge_only.is_empty(), "{hedge_only:?}");
         assert!(
-            matches!(oms.slot(&call("60000"), Side::Bid), Slot::Working(_)),
-            "the option quote is untouched by a hedge decision"
+            matches!(oms.slot(&dated("60000"), Side::Bid), Slot::Working(_)),
+            "the dated quote is untouched by a hedge decision"
         );
     }
 
@@ -3642,7 +3642,7 @@ mod tests {
         });
         let placed = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let Some(Request::Place(order)) = placed.first() else {
             panic!("expected a place")
@@ -3670,7 +3670,7 @@ mod tests {
         });
         let placed = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let Some(Request::Place(order)) = placed.first() else {
             panic!("expected a place")
@@ -3680,20 +3680,20 @@ mod tests {
         let quiet = oms.diff(NanoTime::MAX, &[]);
         assert!(quiet.is_empty(), "{quiet:?}");
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Working(_)
         ));
     }
 
-    /// Options expire and contracts fall out of the selection, so an entry
+    /// Contracts expire and fall out of the selection, so an entry
     /// with nothing working and nothing wanted is dropped rather than held
     /// for the life of the process.
     #[test]
     fn a_quiet_instrument_is_forgotten() {
         let (mut oms, id) = with_a_working_bid();
-        oms.diff(now(1_100), &[Desired::nothing(call("60000"), now(1_100))]);
+        oms.diff(now(1_100), &[Desired::nothing(dated("60000"), now(1_100))]);
         oms.apply(&[cancelled(id)]);
-        oms.diff(now(1_200), &[Desired::nothing(call("60000"), now(1_200))]);
+        oms.diff(now(1_200), &[Desired::nothing(dated("60000"), now(1_200))]);
         assert!(
             oms.entries.is_empty(),
             "an idle slot with nothing wanted holds no state"
@@ -3710,13 +3710,13 @@ mod tests {
             &[
                 Desired {
                     reduce_only: true,
-                    ..want(call("60000"), Some(at("0.05", "10")), None)
+                    ..want(dated("60000"), Some(at("0.05", "10")), None)
                 },
                 Desired {
                     reduce_only: true,
                     ..cross(Side::Ask, at("60000", "100"), 1_000)
                 },
-                want(call("61000"), Some(at("0.05", "10")), None),
+                want(dated("61000"), Some(at("0.05", "10")), None),
             ],
         );
         let flags: Vec<(Inst, bool)> = shown
@@ -3729,8 +3729,8 @@ mod tests {
         assert_eq!(
             flags,
             [
-                (call("60000"), true),
-                (call("61000"), false),
+                (dated("60000"), true),
+                (dated("61000"), false),
                 (perp(), true)
             ]
         );
@@ -3747,11 +3747,11 @@ mod tests {
             &[
                 Desired {
                     as_of: now(1_000),
-                    ..want(call("60000"), Some(at("0.05", "10")), None)
+                    ..want(dated("60000"), Some(at("0.05", "10")), None)
                 },
                 Desired {
                     as_of: now(1_001),
-                    ..want(call("60000"), Some(at("0.04", "10")), None)
+                    ..want(dated("60000"), Some(at("0.04", "10")), None)
                 },
             ],
         );
@@ -3771,11 +3771,11 @@ mod tests {
             &[
                 Desired {
                     as_of: now(1_001),
-                    ..want(call("60000"), Some(at("0.04", "10")), None)
+                    ..want(dated("60000"), Some(at("0.04", "10")), None)
                 },
                 Desired {
                     as_of: now(1_000),
-                    ..want(call("60000"), Some(at("0.05", "10")), None)
+                    ..want(dated("60000"), Some(at("0.05", "10")), None)
                 },
             ],
         );
@@ -3815,7 +3815,7 @@ mod tests {
             now(1_000),
             &[
                 want(
-                    call("60000"),
+                    dated("60000"),
                     Some(at("0.05", "10")),
                     Some(at("0.06", "10")),
                 ),
@@ -3832,7 +3832,7 @@ mod tests {
         }
 
         assert_eq!(oms.cancel_all(now(1_050)), Some(Request::CancelAll));
-        for instrument in [call("60000"), perp()] {
+        for instrument in [dated("60000"), perp()] {
             for side in [Side::Bid, Side::Ask] {
                 let slot = oms.slot(&instrument, side);
                 assert!(
@@ -3864,7 +3864,7 @@ mod tests {
         let mut oms = oms();
         let placed = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let Some(Request::Place(order)) = placed.first() else {
             panic!("expected a place")
@@ -3872,7 +3872,7 @@ mod tests {
 
         assert_eq!(oms.cancel_all(now(1_050)), Some(Request::CancelAll));
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Pending(_)
         ));
 
@@ -3892,7 +3892,7 @@ mod tests {
             now(1_000),
             &[
                 want(
-                    call("60000"),
+                    dated("60000"),
                     Some(at("0.05", "10")),
                     Some(at("0.06", "10")),
                 ),
@@ -3907,7 +3907,7 @@ mod tests {
         oms.apply(&[ack(ids[0]), ack(ids[1])]);
         assert_eq!(oms.cancel_all(now(1_050)), Some(Request::CancelAll));
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::PendingCancel(_)
         ));
 
@@ -3924,11 +3924,11 @@ mod tests {
             "the refusal was routed to the cancel-all"
         );
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Working(_)
         ));
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Ask),
+            oms.slot(&dated("60000"), Side::Ask),
             Slot::Working(_)
         ));
         assert!(
@@ -3948,7 +3948,7 @@ mod tests {
             order: ids[0],
             ..Retired::default()
         })]);
-        assert_eq!(oms.slot(&call("60000"), Side::Bid), Slot::Idle);
+        assert_eq!(oms.slot(&dated("60000"), Side::Bid), Slot::Idle);
     }
 
     /// An unattributed reject answers the cancel-all only while one is in
@@ -3959,10 +3959,10 @@ mod tests {
     #[test]
     fn an_unattributed_reject_with_no_cancel_all_in_flight_is_unrouted() {
         let (mut oms, id) = with_a_working_bid();
-        let pulled = oms.diff(now(1_100), &[want(call("60000"), None, None)]);
+        let pulled = oms.diff(now(1_100), &[want(dated("60000"), None, None)]);
         assert_eq!(pulled.as_slice(), [Request::Cancel(id)]);
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::PendingCancel(_)
         ));
 
@@ -3975,7 +3975,7 @@ mod tests {
         assert_eq!(oms.cancel_all_refused(), 0, "no cancel-all was sent");
         assert_eq!(oms.unrouted(), 1);
         assert!(
-            matches!(oms.slot(&call("60000"), Side::Bid), Slot::PendingCancel(_)),
+            matches!(oms.slot(&dated("60000"), Side::Bid), Slot::PendingCancel(_)),
             "the single cancel is still in flight"
         );
         assert!(oms.diff(now(1_200), &[]).is_empty(), "nothing is re-sent");
@@ -3989,7 +3989,7 @@ mod tests {
         })]);
         let placed = oms.diff(
             now(1_300),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let id = placed[0].order().unwrap();
         oms.apply(&[ack(id)]);
@@ -4005,14 +4005,14 @@ mod tests {
         assert_eq!(oms.unrouted(), 2);
     }
 
-    /// A call with a working bid and a working ask, the bid's single cancel
+    /// A contract with a working bid and a working ask, the bid's single cancel
     /// in flight, and then a cancel-all, which pulls only the ask.
     fn a_single_cancel_then_a_cancel_all() -> (Oms, ClientOrderId, ClientOrderId) {
         let mut oms = oms();
         let placed = oms.diff(
             now(1_000),
             &[want(
-                call("60000"),
+                dated("60000"),
                 Some(at("0.05", "10")),
                 Some(at("0.06", "10")),
             )],
@@ -4022,7 +4022,7 @@ mod tests {
         };
         let (bid, ask) = (bid.id, ask.id);
         oms.apply(&[ack(bid), ack(ask)]);
-        let mut withdrawn = want(call("60000"), None, Some(at("0.06", "10")));
+        let mut withdrawn = want(dated("60000"), None, Some(at("0.06", "10")));
         withdrawn.as_of = now(1_100);
         assert_eq!(
             oms.diff(now(1_100), &[withdrawn]).as_slice(),
@@ -4030,7 +4030,7 @@ mod tests {
         );
         assert_eq!(oms.cancel_all(now(1_150)), Some(Request::CancelAll));
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Ask),
+            oms.slot(&dated("60000"), Side::Ask),
             Slot::PendingCancel(_)
         ));
         (oms, bid, ask)
@@ -4050,11 +4050,11 @@ mod tests {
         })]);
         assert_eq!(oms.cancel_all_refused(), 1);
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::PendingCancel(resting) if resting.id == bid
         ));
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Ask),
+            oms.slot(&dated("60000"), Side::Ask),
             Slot::Working(resting) if resting.id == ask
         ));
         assert_eq!(oms.diff(now(1_200), &[]).as_slice(), [Request::Cancel(ask)]);
@@ -4075,7 +4075,7 @@ mod tests {
         })]);
         assert_eq!((oms.cancel_all_refused(), oms.unrouted()), (0, 1));
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::PendingCancel(_)
         ));
         assert!(oms.diff(now(1_300), &[]).is_empty(), "nothing is re-sent");
@@ -4090,12 +4090,12 @@ mod tests {
         assert_eq!(oms.cancel_all(now(1_050)), Some(Request::CancelAll));
         oms.apply(&[cancelled(id)]);
 
-        let mut decided = want(call("60000"), Some(at("0.05", "10")), None);
+        let mut decided = want(dated("60000"), Some(at("0.05", "10")), None);
         decided.as_of = now(2_000);
         let placed = oms.diff(now(2_000), &[decided]);
         let id = placed[0].order().unwrap();
         oms.apply(&[ack(id)]);
-        let mut withdrawn = want(call("60000"), None, None);
+        let mut withdrawn = want(dated("60000"), None, None);
         withdrawn.as_of = now(2_100);
         assert_eq!(
             oms.diff(now(2_100), &[withdrawn]).as_slice(),
@@ -4110,7 +4110,7 @@ mod tests {
         })]);
         assert_eq!((oms.cancel_all_refused(), oms.unrouted()), (0, 1));
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::PendingCancel(_)
         ));
     }
@@ -4125,7 +4125,7 @@ mod tests {
         oms.apply(&[cancelled(id)]);
         assert!(oms.diff(now(1_600), &[]).is_empty());
 
-        let stale = want(call("60000"), Some(at("0.05", "10")), None);
+        let stale = want(dated("60000"), Some(at("0.05", "10")), None);
         assert!(
             oms.diff(now(1_700), &[stale]).is_empty(),
             "decided at 1_000, before the cancel-all"
@@ -4146,7 +4146,7 @@ mod tests {
     #[test]
     fn a_refused_lone_level_is_not_sent_again_after_the_entry_goes_quiet() {
         let mut oms = oms();
-        let decided = want(call("60000"), Some(at("0.05", "10")), None);
+        let decided = want(dated("60000"), Some(at("0.05", "10")), None);
         let placed = oms.diff(now(1_000), &[decided]);
         let id = placed[0].order().unwrap();
         oms.apply(&[reject(id, RejectReason::PostOnlyWouldCross)]);
@@ -4167,7 +4167,7 @@ mod tests {
         let mut oms = oms();
         let placed = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.0503", "10")), None)],
+            &[want(dated("60000"), Some(at("0.0503", "10")), None)],
         );
         let id = placed[0].order().unwrap();
         // Rounded to a tick of 0.0005 and trimmed to a lot of 5.
@@ -4178,7 +4178,7 @@ mod tests {
             ..ack(id).into_ack()
         })]);
         assert_eq!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Working(Placed {
                 id,
                 price: px("0.05"),
@@ -4193,12 +4193,12 @@ mod tests {
         // The same decision again asks nothing: the venue has answered it.
         let again = oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.0503", "10")), None)],
+            &[want(dated("60000"), Some(at("0.0503", "10")), None)],
         );
         assert!(again.is_empty(), "{again:?}");
 
         // A fresh decision asks, and is amended to.
-        let mut fresh = want(call("60000"), Some(at("0.0503", "10")), None);
+        let mut fresh = want(dated("60000"), Some(at("0.0503", "10")), None);
         fresh.as_of = now(1_200);
         let requests = oms.diff(now(1_200), &[fresh]);
         let [Request::Amend(amend)] = requests.as_slice() else {
@@ -4214,7 +4214,7 @@ mod tests {
             ..ack(id).into_ack()
         })]);
         assert_eq!(
-            oms.slot(&call("60000"), Side::Bid)
+            oms.slot(&dated("60000"), Side::Bid)
                 .placed()
                 .map(|p| (p.price, p.remaining)),
             Some((px("0.05"), qty("10")))
@@ -4234,7 +4234,7 @@ mod tests {
         });
         let placed = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "10")), None)],
+            &[want(dated("60000"), Some(at("0.05", "10")), None)],
         );
         let Some(Request::Place(order)) = placed.first() else {
             panic!("expected a place")
@@ -4243,20 +4243,20 @@ mod tests {
 
         let inside = oms.diff(
             now(1_100),
-            &[want(call("60000"), Some(at("0.0505", "10")), None)],
+            &[want(dated("60000"), Some(at("0.0505", "10")), None)],
         );
         assert!(inside.is_empty(), "{inside:?}");
 
         let resized = oms.diff(
             now(1_200),
-            &[want(call("60000"), Some(at("0.0505", "12")), None)],
+            &[want(dated("60000"), Some(at("0.0505", "12")), None)],
         );
         assert_eq!(resized.len(), 1, "a size change is worth a message");
         oms.apply(&[ack(order.id)]);
 
         let outside = oms.diff(
             now(1_300),
-            &[want(call("60000"), Some(at("0.06", "12")), None)],
+            &[want(dated("60000"), Some(at("0.06", "12")), None)],
         );
         assert_eq!(outside.len(), 1, "{outside:?}");
     }
@@ -4269,7 +4269,7 @@ mod tests {
         let mut oms = oms();
         let requests = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "0")), None)],
+            &[want(dated("60000"), Some(at("0.05", "0")), None)],
         );
         assert!(requests.is_empty(), "{requests:?}");
         assert_eq!(oms.refused(), 1);
@@ -4289,7 +4289,7 @@ mod tests {
         oms.apply(&[ack(id)]);
         assert_eq!(oms.unrouted(), 2);
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Working(_)
         ));
 
@@ -4299,7 +4299,7 @@ mod tests {
         oms.apply(&[Report::default()]);
         assert_eq!((oms.unrouted(), oms.cancel_all_refused()), (3, 0));
         assert!(matches!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Working(_)
         ));
     }
@@ -4310,7 +4310,7 @@ mod tests {
     /// happened to decide them in.
     #[test]
     fn the_requests_come_out_in_a_deterministic_order() {
-        let instruments = [call("70000"), call("60000"), perp(), call("65000")];
+        let instruments = [dated("70000"), dated("60000"), perp(), dated("65000")];
         let emitted = |seed: usize| -> Vec<Inst> {
             let mut oms = oms();
             // Rotate the input so that insertion order differs between runs.
@@ -4377,7 +4377,7 @@ mod tests {
         let requests = oms.diff(
             now(1_000),
             &[want(
-                call("60000"),
+                dated("60000"),
                 Some(at("0.04", "10")),
                 Some(at("0.06", "10")),
             )],
@@ -4394,7 +4394,7 @@ mod tests {
         oms.apply(&[reject(bid.id, RejectReason::PostOnlyWouldCross)]);
         assert_eq!(oms.rejected(), 1, "and it is counted");
         assert_eq!(
-            oms.slot(&call("60000"), Side::Bid),
+            oms.slot(&dated("60000"), Side::Bid),
             Slot::Idle,
             "the slot is idle, as the state machine says",
         );
@@ -4414,14 +4414,14 @@ mod tests {
         // The ask was never held back: a bid that would cross says nothing
         // about the other side.
         assert!(
-            oms.slot(&call("60000"), Side::Ask).in_flight()
-                || oms.slot(&call("60000"), Side::Ask).placed().is_some(),
+            oms.slot(&dated("60000"), Side::Ask).in_flight()
+                || oms.slot(&dated("60000"), Side::Ask).placed().is_some(),
             "the ask is untouched by the bid's refusal",
         );
 
         // A fresh decision is sent, even at the same price: the strategy has
         // looked again and still wants it.
-        let mut again = want(call("60000"), Some(at("0.04", "10")), None);
+        let mut again = want(dated("60000"), Some(at("0.04", "10")), None);
         again.as_of = now(1_010);
         let requests = oms.diff(now(1_010), &[again]);
         assert!(
@@ -4442,7 +4442,7 @@ mod tests {
             let mut oms = oms();
             let requests = oms.diff(
                 now(1_000),
-                &[want(call("60000"), Some(at("0.04", "10")), None)],
+                &[want(dated("60000"), Some(at("0.04", "10")), None)],
             );
             let Some(Request::Place(bid)) = requests.first().copied() else {
                 panic!("a bid was placed: {requests:?}");
@@ -4451,7 +4451,7 @@ mod tests {
                 oms.apply(&[ack(bid.id)]);
             }
             oms.apply(&[fill(bid.id, "10", "0")]);
-            assert_eq!(oms.slot(&call("60000"), Side::Bid), Slot::Idle);
+            assert_eq!(oms.slot(&dated("60000"), Side::Bid), Slot::Idle);
 
             for tick in 1_001..1_010 {
                 assert!(
@@ -4462,7 +4462,7 @@ mod tests {
                 );
             }
 
-            let mut again = want(call("60000"), Some(at("0.04", "10")), None);
+            let mut again = want(dated("60000"), Some(at("0.04", "10")), None);
             again.as_of = now(1_010);
             assert!(
                 oms.diff(now(1_010), &[again])
@@ -4480,7 +4480,7 @@ mod tests {
         let mut oms = oms();
         let requests = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.04", "10")), None)],
+            &[want(dated("60000"), Some(at("0.04", "10")), None)],
         );
         let Some(Request::Place(bid)) = requests.first().copied() else {
             panic!("a bid was placed: {requests:?}");
@@ -4500,7 +4500,7 @@ mod tests {
     #[test]
     fn a_reject_spends_the_decision_it_answered_not_one_that_arrived_in_flight() {
         let mut oms = oms();
-        let first = want(call("60000"), Some(at("0.04", "10")), None);
+        let first = want(dated("60000"), Some(at("0.04", "10")), None);
         let requests = oms.diff(now(1_000), &[first]);
         let placed = match requests.as_slice() {
             [Request::Place(order)] => *order,
@@ -4512,7 +4512,7 @@ mod tests {
         // remembered.
         let newer = Desired {
             as_of: now(1_005),
-            ..want(call("60000"), Some(at("0.05", "10")), None)
+            ..want(dated("60000"), Some(at("0.05", "10")), None)
         };
         assert!(oms.diff(now(1_005), &[newer]).is_empty());
 
@@ -4713,7 +4713,7 @@ mod tests {
         let placed = |mut oms: Oms| match oms
             .diff(
                 now(1_000),
-                &[want(call("60000"), Some(at("0.05", "10")), None)],
+                &[want(dated("60000"), Some(at("0.05", "10")), None)],
             )
             .as_slice()
         {
@@ -4751,7 +4751,7 @@ mod tests {
             .map(|i| Desired {
                 as_of: now(as_of),
                 ..want(
-                    call(&(60_000 + 1_000 * i).to_string()),
+                    dated(&(60_000 + 1_000 * i).to_string()),
                     Some(at("0.05", "1")),
                     Some(at("0.06", "1")),
                 )
@@ -4807,7 +4807,7 @@ mod tests {
         });
         forever.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.05", "1")), None)],
+            &[want(dated("60000"), Some(at("0.05", "1")), None)],
         );
         forever.diff(now(2_000), &[cross(Side::Bid, at("61000", "1"), 2_000)]);
         assert_eq!(forever.next_deadline(now(2_000)), None);
@@ -4825,7 +4825,7 @@ mod tests {
         });
         let quote = |as_of| Desired {
             as_of: now(as_of),
-            ..want(call("60000"), Some(at("0.05", "10")), None)
+            ..want(dated("60000"), Some(at("0.05", "10")), None)
         };
         oms.diff(now(1_000), &[quote(1_000)]);
         assert_eq!(oms.next_deadline(now(1_000)), Some(now(1_000_001_001)));
@@ -4903,7 +4903,7 @@ mod tests {
             4 * SEC,
         ];
         let prices = ["0.04", "0.05", "0.06", "0.07"];
-        let strikes = ["60000", "61000", "62000"];
+        let contracts = ["60000", "61000", "62000"];
 
         for seed in 0..64 {
             let mut rng = Lcg(seed);
@@ -4939,17 +4939,17 @@ mod tests {
                 oms.apply(&reports);
                 // What the strategy decides, if anything, this step.
                 let mut desired = Vec::new();
-                for strike in strikes {
+                for contract in contracts {
                     match rng.next(6) {
                         0 | 1 => desired.push(Desired {
                             as_of: now(t),
                             ..want(
-                                call(strike),
+                                dated(contract),
                                 Some(at(prices[rng.next(2) as usize], "1")),
                                 Some(at(prices[2 + rng.next(2) as usize], "1")),
                             )
                         }),
-                        2 => desired.push(Desired::nothing(call(strike), now(t))),
+                        2 => desired.push(Desired::nothing(dated(contract), now(t))),
                         _ => {}
                     }
                 }
@@ -5006,7 +5006,7 @@ mod tests {
             &(0..4)
                 .map(|i| {
                     want(
-                        call(&(60_000 + 1_000 * i).to_string()),
+                        dated(&(60_000 + 1_000 * i).to_string()),
                         Some(at("0.05", "1")),
                         None,
                     )
@@ -5021,9 +5021,9 @@ mod tests {
         // Ten seconds on the bucket is full again (four). Wanted now, in
         // walk order: a place on a new contract (59000 sorts first), an
         // amend (60000), a cancel (61000), an amend (62000), a cancel (63000).
-        let decided = |strike: &str, bid: Option<Level>| Desired {
+        let decided = |price: &str, bid: Option<Level>| Desired {
             as_of: now(11 * SEC),
-            ..want(call(strike), bid, None)
+            ..want(dated(price), bid, None)
         };
         let requests = oms.diff(
             now(11 * SEC),
@@ -5046,14 +5046,14 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                ("amend", call("60000")),
-                ("cancel", call("61000")),
-                ("amend", call("62000")),
-                ("cancel", call("63000")),
+                ("amend", dated("60000")),
+                ("cancel", dated("61000")),
+                ("amend", dated("62000")),
+                ("cancel", dated("63000")),
             ],
             "both cancels and both amends, in walk order; not the place"
         );
-        assert_eq!(oms.slot(&call("59000"), Side::Bid), Slot::Idle);
+        assert_eq!(oms.slot(&dated("59000"), Side::Bid), Slot::Idle);
         assert_eq!(oms.pacing().waiting, 1);
     }
 
@@ -5078,7 +5078,7 @@ mod tests {
         // The ask at 0.06 waits. The strategy moves it to 0.07.
         let moved = Desired {
             as_of: now(SEC + 1),
-            ..want(call("60000"), Some(at("0.05", "1")), Some(at("0.07", "1")))
+            ..want(dated("60000"), Some(at("0.05", "1")), Some(at("0.07", "1")))
         };
         let quiet = oms.diff(now(SEC + 1), &[moved]);
         assert!(quiet.is_empty(), "{quiet:?}");
@@ -5105,7 +5105,7 @@ mod tests {
         oms.diff(now(SEC), &two_ways(1, SEC));
         oms.diff(
             now(SEC + 1),
-            &[Desired::nothing(call("60000"), now(SEC + 1))],
+            &[Desired::nothing(dated("60000"), now(SEC + 1))],
         );
         assert_eq!(oms.pacing().superseded, 1);
         assert_eq!(oms.pacing().waiting, 0);
@@ -5149,9 +5149,9 @@ mod tests {
         // again in its place and one released.
         let moved = Desired {
             as_of: now(SEC + 1),
-            ..want(call("61000"), Some(at("0.04", "1")), Some(at("0.06", "1")))
+            ..want(dated("61000"), Some(at("0.04", "1")), Some(at("0.06", "1")))
         };
-        let withdrawn = Desired::nothing(call("62000"), now(SEC + 1));
+        let withdrawn = Desired::nothing(dated("62000"), now(SEC + 1));
         oms.diff(now(SEC + 1), &[moved, withdrawn]);
         assert!(oms.pacing().superseded >= 1);
         agrees(&oms, "superseded");
@@ -5199,7 +5199,7 @@ mod tests {
             .map(|i| Desired {
                 as_of: now(SEC),
                 ..want(
-                    call(&(60_000 + 1_000 * i).to_string()),
+                    dated(&(60_000 + 1_000 * i).to_string()),
                     Some(at("0.05", "1")),
                     None,
                 )
@@ -5291,7 +5291,7 @@ mod tests {
         });
         let out = oms.diff(
             now(1_000),
-            &[want(call("60000"), Some(at("0.01", "1")), None)],
+            &[want(dated("60000"), Some(at("0.01", "1")), None)],
         );
         let [Request::Place(order)] = out.as_slice() else {
             panic!("{out:?}")
@@ -5316,8 +5316,8 @@ mod tests {
             }),
             ..config()
         });
-        let c60 = call("60000");
-        let c61 = call("61000");
+        let c60 = dated("60000");
+        let c61 = dated("61000");
         let out = oms.diff(
             now(1_000),
             &[
@@ -5459,7 +5459,7 @@ mod tests {
         let [Request::Place(order)] = later.as_slice() else {
             panic!("{later:?}")
         };
-        assert_eq!(order.instrument, call("60000"));
+        assert_eq!(order.instrument, dated("60000"));
         assert_eq!(order.side, Side::Ask);
         assert_eq!(order.created, now(2 * SEC));
         assert_eq!(oms.pacing().waiting, 2);
@@ -5468,7 +5468,7 @@ mod tests {
         assert_eq!(
             oms.held().collect::<Vec<_>>(),
             [Side::Bid, Side::Ask].map(|side| HeldRequest::Slot {
-                instrument: call("61000"),
+                instrument: dated("61000"),
                 side,
                 triggered: false,
                 index: 0,
@@ -5517,8 +5517,8 @@ mod tests {
             lifetime: Lifetime::Day,
             ..config()
         });
-        let c60 = call("60000");
-        let c61 = call("61000");
+        let c60 = dated("60000");
+        let c61 = dated("61000");
         let out = oms.diff(now(1_000), &[want(c60, Some(at("0.01", "1")), None)]);
         let [Request::Place(order)] = out.as_slice() else {
             panic!("{out:?}")
@@ -5564,10 +5564,10 @@ mod tests {
         Ladder::from_levels(side, &levels).expect("a monotone ladder")
     }
 
-    /// `call("60000")` wanting `levels` bid, as of `as_of`.
+    /// `dated("60000")` wanting `levels` bid, as of `as_of`.
     fn bids(levels: &[(&str, &str)], as_of: u64) -> Desired {
         Desired::rest(
-            call("60000"),
+            dated("60000"),
             now(as_of),
             Side::Bid,
             ladder(Side::Bid, levels),
@@ -5586,11 +5586,11 @@ mod tests {
         oms.apply(&acks);
     }
 
-    /// The prices working or in flight on the bid of `call("60000")`, best
+    /// The prices working or in flight on the bid of `dated("60000")`, best
     /// first.
     fn bid_prices(oms: &Oms) -> Vec<Px> {
         let mut prices: Vec<Px> = oms
-            .slots(&call("60000"), Side::Bid)
+            .slots(&dated("60000"), Side::Bid)
             .iter()
             .filter_map(|slot| slot.placed().map(|placed| placed.price))
             .collect();
@@ -5598,9 +5598,9 @@ mod tests {
         prices
     }
 
-    /// The id of the order working at `price` on the bid of `call("60000")`.
+    /// The id of the order working at `price` on the bid of `dated("60000")`.
     fn bid_at(oms: &Oms, price: &str) -> ClientOrderId {
-        oms.slots(&call("60000"), Side::Bid)
+        oms.slots(&dated("60000"), Side::Bid)
             .iter()
             .find_map(|slot| match slot {
                 Slot::Working(resting) if resting.price == px(price) => Some(resting.id),
@@ -5610,7 +5610,7 @@ mod tests {
     }
 
     /// An OMS with `[0.050, 0.049, 0.048] × 10` working on the bid of
-    /// `call("60000")`, decided at 1_000.
+    /// `dated("60000")`, decided at 1_000.
     fn with_a_working_ladder() -> Oms {
         let mut oms = oms();
         let placed = oms.diff(
@@ -5687,14 +5687,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            oms.slots(&call("60000"), Side::Bid)
+            oms.slots(&dated("60000"), Side::Bid)
                 .iter()
                 .filter(|slot| slot.in_flight())
                 .count(),
             3
         );
         assert_eq!(
-            oms.slot(&call("60000"), Side::Bid)
+            oms.slot(&dated("60000"), Side::Bid)
                 .placed()
                 .map(|p| p.price),
             Some(px("0.050")),
@@ -5763,7 +5763,7 @@ mod tests {
             ..bids(&[], as_of)
         };
         let ask_at = |oms: &Oms, price: &str| -> ClientOrderId {
-            oms.slots(&call("60000"), Side::Ask)
+            oms.slots(&dated("60000"), Side::Ask)
                 .iter()
                 .find_map(|slot| match slot {
                     Slot::Working(resting) if resting.price == px(price) => Some(resting.id),
@@ -5840,7 +5840,7 @@ mod tests {
             other => panic!("expected one place, got {other:?}"),
         }
         let pulled = oms
-            .slots(&call("60000"), Side::Bid)
+            .slots(&dated("60000"), Side::Bid)
             .iter()
             .filter(|slot| matches!(slot, Slot::PendingCancel(resting) if resting.id == bottom))
             .count();
@@ -5884,7 +5884,7 @@ mod tests {
             resized.as_slice(),
             [Request::Amend(Amend {
                 order: middle,
-                instrument: call("60000"),
+                instrument: dated("60000"),
                 price: px("0.049"),
                 qty: qty("4"),
                 trigger: None,
@@ -6103,7 +6103,7 @@ mod tests {
     fn cancel_all_empties_every_rung() {
         let mut oms = with_a_working_ladder();
         assert_eq!(oms.cancel_all(now(1_100)), Some(Request::CancelAll));
-        let slots = oms.slots(&call("60000"), Side::Bid);
+        let slots = oms.slots(&dated("60000"), Side::Bid);
         let ids: Vec<ClientOrderId> = slots
             .iter()
             .filter_map(|slot| match slot {
@@ -6115,7 +6115,7 @@ mod tests {
         assert_eq!(ids.len(), 3);
         oms.apply(&ids.iter().map(|&id| cancelled(id)).collect::<Vec<_>>());
         assert!(
-            oms.slots(&call("60000"), Side::Bid)
+            oms.slots(&dated("60000"), Side::Bid)
                 .iter()
                 .all(|slot| *slot == Slot::Idle)
         );
@@ -6212,10 +6212,10 @@ mod tests {
         assert_eq!(bid_prices(&shuffled), bid_prices(&straight));
         assert_ne!(
             shuffled
-                .slots(&call("60000"), Side::Bid)
+                .slots(&dated("60000"), Side::Bid)
                 .map(|slot| slot.placed().map(|p| p.price)),
             straight
-                .slots(&call("60000"), Side::Bid)
+                .slots(&dated("60000"), Side::Bid)
                 .map(|slot| slot.placed().map(|p| p.price)),
             "the slots hold the ladder in different orders"
         );
@@ -6497,7 +6497,7 @@ mod tests {
             ..stop(at("0.049", "1"), "0.05", 1_000)
         };
         let both = Desired {
-            instrument: call("60000"),
+            instrument: dated("60000"),
             bids: Ladder::one(at("0.040", "1")),
             ..stop(at("0.049", "1"), "0.05", 1_000)
         };
