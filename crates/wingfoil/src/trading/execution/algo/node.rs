@@ -435,6 +435,59 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "execution-testing")]
+    #[test]
+    fn a_twap_can_lapse_while_the_oms_holds_a_cross() {
+        use crate::trading::execution::oms::OmsLoopOps;
+        use crate::trading::execution::testing::{Profile, SimVenue, Touch};
+
+        let ms = |n| NanoTime::ZERO + Duration::from_millis(n);
+        let replay = |config| {
+            let g = GraphBuilder::new();
+            let touches = g.replay([(Touch::new(A, px("100"), px("100.25")), ms(0))]);
+            let venue = SimVenue::new(Profile::EXCHANGE, Epoch::ZERO, &touches);
+            let oms = g.oms(config, Epoch::ZERO).venue(&venue);
+            let parent = Parent::twap(A, Side::Ask, q("100"), px("90"), ms(1_000), 10).unwrap();
+            let parents = g.replay([(parent, ms(1))]);
+            let clock = g.ticker(Duration::from_millis(10));
+            let (desired, progress) = parents.algo(&oms.landed(), &oms.session().reports, &clock);
+            let (requests, _pacing) = oms.desired(&desired).build();
+            let requests = requests.with_time().accumulate();
+            let last = progress.filter_map(|burst| burst.last().copied());
+            let mut runner = g.build();
+            runner
+                .run(
+                    RunMode::HistoricalFrom(NanoTime::ZERO),
+                    RunFor::Duration(Duration::from_millis(1_500)),
+                )
+                .unwrap();
+            let mut sent = Vec::new();
+            for (at, burst) in runner.value(&requests) {
+                for request in &burst {
+                    sent.push((at, place(request).2));
+                }
+            }
+            (sent, runner.value(&last))
+        };
+
+        // Known limitation (#1063): the parent decides all ten clips but
+        // lapses at 1,000 ms. The 1 s retake ends at 1,001 ms.
+        let (sent, done) = replay(Config::unmetered());
+        assert_eq!(sent, [(ms(1), q("10"))]);
+        assert_eq!(done.at, ms(1_000));
+        assert_eq!(done.clips, 10);
+        assert_eq!((done.filled, done.status), (q("10"), Status::Lapsed));
+
+        // The second clip is due at 100.9 ms. The next clock beat is at 110 ms.
+        let (sent, done) = replay(Config::unmetered().with_retake(Duration::from_millis(50)));
+        assert_eq!(
+            sent,
+            [1, 110, 210, 310, 410, 510, 610, 710, 810, 910].map(|at| (ms(at), q("10")))
+        );
+        assert_eq!(done.clips, 10);
+        assert_eq!((done.filled, done.status), (q("100"), Status::Filled));
+    }
+
     /// A clip decided while the last IOC is still in flight is re-sized by
     /// that IOC's fill before the slot frees: the OMS sends what is short
     /// of the schedule, not what the clip first said.
