@@ -21,10 +21,10 @@
 //! notional entered at `P` and marked at `M` is worth `N × (1/P − 1/M)` of
 //! the base. Straight-line PnL in `P`
 //! is wrong, and wrong in the direction that matters — it understates the
-//! loss on the way down, which is the side a short gamma book is exposed on.
+//! loss on the way down, which is the side a short book is exposed on.
 //!
-//! A linear contract — a spot position, a linear future, an inverse
-//! *option*, sized in the base with its premium quoted in the base — is linear:
+//! A linear contract — a spot position, a linear future, one
+//! sized in the base and quoted in the base — is linear:
 //! `q × (m − c)`, times the contract's multiplier where one unit is not
 //! worth one price unit (an index future at $50 a point).
 //!
@@ -102,7 +102,7 @@ pub use node::{PositionOp, PositionOps, PositionWiring};
 pub enum Measure {
     /// The measure *is* the price: a contract sized in units of what it
     /// is priced in the settlement currency of — a spot position, a linear
-    /// future, an inverse option (sized and quoted in the base currency). A
+    /// future, a contract sized and quoted in the base currency. A
     /// long gains as the price rises.
     Linear,
     /// The measure is the price times what one unit is worth per unit of
@@ -800,14 +800,14 @@ mod tests {
     }
 
     /// A test instrument covering the ways a contract makes money: an
-    /// inverse call by strike (sized in coin, premium quoted in coin — so
+    /// dated contract by price (sized in coin, quoted in coin — so
     /// linear), the inverse perp (sized in dollars, settled in coin), a
     /// linear perp settled in USDC, a BTC/USDC spot pair, and two dollar
     /// futures whose unit is not one price unit — an index future at fifty a
     /// point and a mini at a tenth.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
     enum Inst {
-        Call(Px),
+        Dated(Px),
         #[default]
         Perp,
         LinearPerp,
@@ -825,7 +825,7 @@ mod tests {
     /// valued — the caller's choice, and the one the fold must survive.
     fn measure(instrument: &Inst) -> Option<Measure> {
         match instrument {
-            Inst::Call(_) => Some(Measure::Linear),
+            Inst::Dated(_) => Some(Measure::Linear),
             Inst::Perp => Some(Measure::Inverse),
             Inst::Index => Measure::scaled(qty("50")),
             Inst::Mini => Measure::scaled(qty("0.1")),
@@ -835,7 +835,7 @@ mod tests {
 
     fn settles_in(instrument: &Inst) -> Ccy {
         match instrument {
-            Inst::Call(_) | Inst::Perp => Ccy::Btc,
+            Inst::Dated(_) | Inst::Perp => Ccy::Btc,
             Inst::LinearPerp | Inst::Spot | Inst::Index | Inst::Mini => Ccy::Usdc,
         }
     }
@@ -856,13 +856,13 @@ mod tests {
         Qty::parse(s).unwrap()
     }
 
-    /// A BTC inverse call — sized in coin, premium quoted in coin.
-    fn call() -> Inst {
-        strike_at("60000")
+    /// A BTC dated contract — sized in coin, quoted in coin.
+    fn dated() -> Inst {
+        dated_at("60000")
     }
 
-    fn strike_at(strike: &str) -> Inst {
-        Inst::Call(px(strike))
+    fn dated_at(price: &str) -> Inst {
+        Inst::Dated(px(price))
     }
 
     /// The inverse perp — sized in dollars, settled in coin.
@@ -897,17 +897,17 @@ mod tests {
         fill(instrument, side, q, price, "0")
     }
 
-    // ---------------------------------------------------------------- option
+    // ----------------------------------------------------------- coin-quoted
 
-    /// An inverse option is sized in coin and its premium is quoted in coin,
+    /// A contract sized in coin and quoted in coin is linear in its price,
     /// so its PnL is the straight-line one: ten at 0.05 marked at 0.06 is
     /// 0.1 coin.
     #[test]
-    fn an_option_position_is_linear_in_the_premium() {
+    fn a_coin_quoted_position_is_linear_in_its_price() {
         let mut book = book();
-        book.apply(&[free(call(), Side::Bid, "10", "0.05")]);
+        book.apply(&[free(dated(), Side::Bid, "10", "0.05")]);
 
-        let position = book.position(&call()).unwrap();
+        let position = book.position(&dated()).unwrap();
         assert_eq!(position.net(), qty("10"));
         assert_eq!(position.measure, Some(Measure::Linear));
         assert_eq!(position.entry(), Some(px("0.05")));
@@ -925,7 +925,7 @@ mod tests {
     #[test]
     fn a_close_too_large_to_apportion_exactly_is_still_booked() {
         let mut book = book();
-        let shib = call(); // linear, like any spot or linear contract
+        let shib = dated(); // linear, like any spot or linear contract
         book.apply(&[free(shib, Side::Bid, "10000000000000", "0.00001")]);
         let position = book.position(&shib).unwrap();
         assert_eq!(position.cost, qty("100000000"));
@@ -966,17 +966,17 @@ mod tests {
         assert_eq!(apportion(whole, closed, Qty::ZERO), None);
     }
 
-    /// The v0 trade: sell premium, buy it back cheaper. Realised is booked
+    /// The v0 trade: sell, buy it back cheaper. Realised is booked
     /// on the closing fill and the position goes flat.
     #[test]
     fn a_short_option_bought_back_cheaper_books_the_difference() {
         let mut book = book();
         book.apply(&[
-            free(call(), Side::Ask, "10", "0.05"),
-            free(call(), Side::Bid, "10", "0.03"),
+            free(dated(), Side::Ask, "10", "0.05"),
+            free(dated(), Side::Bid, "10", "0.03"),
         ]);
 
-        let position = book.position(&call()).unwrap();
+        let position = book.position(&dated()).unwrap();
         assert!(position.is_flat());
         assert_eq!(position.realised(), qty("0.2"), "10 × 0.02");
         assert_eq!(position.unrealised(px("0.09")), Some(Qty::ZERO));
@@ -993,10 +993,10 @@ mod tests {
     fn a_short_option_bought_back_dearer_books_a_loss() {
         let mut book = book();
         book.apply(&[
-            free(call(), Side::Ask, "10", "0.05"),
-            free(call(), Side::Bid, "10", "0.09"),
+            free(dated(), Side::Ask, "10", "0.05"),
+            free(dated(), Side::Bid, "10", "0.09"),
         ]);
-        assert_eq!(book.position(&call()).unwrap().realised(), qty("-0.4"));
+        assert_eq!(book.position(&dated()).unwrap().realised(), qty("-0.4"));
     }
 
     // --------------------------------------------------------------- inverse
@@ -1022,7 +1022,7 @@ mod tests {
         assert_ne!(position.unrealised(px("120000")), Some(qty("1")));
     }
 
-    /// The side of the non-linearity that matters to a short gamma book: the
+    /// The side of the non-linearity that matters to a short book: the
     /// loss on the way down is *larger* than a straight line says, and this
     /// is the test that would fail if the fold booked one.
     #[test]
@@ -1210,10 +1210,10 @@ mod tests {
     fn adding_to_a_position_averages_it_and_books_nothing() {
         let mut book = book();
         book.apply(&[
-            free(call(), Side::Ask, "10", "0.06"),
-            free(call(), Side::Ask, "10", "0.04"),
+            free(dated(), Side::Ask, "10", "0.06"),
+            free(dated(), Side::Ask, "10", "0.04"),
         ]);
-        let position = book.position(&call()).unwrap();
+        let position = book.position(&dated()).unwrap();
         assert_eq!(position.net(), qty("-20"));
         assert_eq!(position.entry(), Some(px("0.05")));
         assert_eq!(position.realised(), Qty::ZERO);
@@ -1226,10 +1226,10 @@ mod tests {
     fn a_partial_close_books_its_share_and_leaves_the_entry_alone() {
         let mut book = book();
         book.apply(&[
-            free(call(), Side::Ask, "10", "0.05"),
-            free(call(), Side::Bid, "4", "0.03"),
+            free(dated(), Side::Ask, "10", "0.05"),
+            free(dated(), Side::Bid, "4", "0.03"),
         ]);
-        let position = book.position(&call()).unwrap();
+        let position = book.position(&dated()).unwrap();
         assert_eq!(position.net(), qty("-6"));
         assert_eq!(position.realised(), qty("0.08"), "4 × 0.02");
         assert_eq!(position.entry(), Some(px("0.05")), "the rest is untouched");
@@ -1242,10 +1242,10 @@ mod tests {
     fn a_fill_that_flips_the_position_books_the_close_and_opens_the_rest() {
         let mut book = book();
         book.apply(&[
-            free(call(), Side::Bid, "10", "0.05"),
-            free(call(), Side::Ask, "15", "0.06"),
+            free(dated(), Side::Bid, "10", "0.05"),
+            free(dated(), Side::Ask, "15", "0.06"),
         ]);
-        let position = book.position(&call()).unwrap();
+        let position = book.position(&dated()).unwrap();
         assert_eq!(position.net(), qty("-5"));
         assert_eq!(position.realised(), qty("0.1"), "10 × 0.01 on the close");
         assert_eq!(
@@ -1280,10 +1280,10 @@ mod tests {
     fn fees_are_their_own_line_and_realised_is_gross() {
         let mut book = book();
         book.apply(&[
-            fill(call(), Side::Ask, "10", "0.05", "0.001"),
-            fill(call(), Side::Bid, "10", "0.03", "0.001"),
+            fill(dated(), Side::Ask, "10", "0.05", "0.001"),
+            fill(dated(), Side::Bid, "10", "0.03", "0.001"),
         ]);
-        let pnl = book.position(&call()).unwrap().pnl(px("0.03")).unwrap();
+        let pnl = book.position(&dated()).unwrap().pnl(px("0.03")).unwrap();
         assert_eq!(pnl.realised, qty("0.2"), "gross");
         assert_eq!(pnl.fees, qty("0.002"));
         assert_eq!(pnl.unrealised, Qty::ZERO);
@@ -1294,8 +1294,8 @@ mod tests {
     #[test]
     fn a_rebate_is_a_negative_fee() {
         let mut book = book();
-        book.apply(&[fill(call(), Side::Ask, "10", "0.05", "-0.0004")]);
-        let position = book.position(&call()).unwrap();
+        book.apply(&[fill(dated(), Side::Ask, "10", "0.05", "-0.0004")]);
+        let position = book.position(&dated()).unwrap();
         assert_eq!(position.fees(), qty("-0.0004"));
         assert_eq!(
             position.pnl(px("0.05")).unwrap().net(),
@@ -1357,8 +1357,8 @@ mod tests {
     #[test]
     fn an_untraded_instrument_is_flat_rather_than_missing() {
         let book = book();
-        assert_eq!(book.net(&call()), Qty::ZERO);
-        assert_eq!(book.position(&call()), None);
+        assert_eq!(book.net(&dated()), Qty::ZERO);
+        assert_eq!(book.position(&dated()), None);
         assert!(book.is_empty());
     }
 
@@ -1368,7 +1368,7 @@ mod tests {
     fn a_total_is_one_currency_at_a_time() {
         let mut book = book();
         book.apply(&[
-            fill(call(), Side::Ask, "10", "0.05", "0.001"),
+            fill(dated(), Side::Ask, "10", "0.05", "0.001"),
             fill(perp(), Side::Bid, "60000", "60000", "0.0002"),
             // A linear contract settles in the quote currency, so it is not
             // in a coin total at all.
@@ -1376,7 +1376,7 @@ mod tests {
         ]);
 
         let marks = |instrument: &Inst| match *instrument {
-            i if i == call() => Some(px("0.03")),
+            i if i == dated() => Some(px("0.03")),
             i if i == perp() => Some(px("120000")),
             _ => Some(px("60000")),
         };
@@ -1386,7 +1386,7 @@ mod tests {
         assert_eq!(
             total.unrealised,
             qty("0.7"),
-            "0.2 on the option, 0.5 on the perp"
+            "0.2 on the dated one, 0.5 on the perp"
         );
         assert_eq!(
             total.fees,
@@ -1401,11 +1401,11 @@ mod tests {
     #[test]
     fn a_total_refuses_rather_than_omit_an_open_position() {
         let mut book = book();
-        book.apply(&[free(call(), Side::Ask, "10", "0.05")]);
+        book.apply(&[free(dated(), Side::Ask, "10", "0.05")]);
         assert_eq!(book.total(in_ccy(Ccy::Btc), |_| None), None);
 
         // Closed out, it needs no mark and does not withhold one.
-        book.apply(&[free(call(), Side::Bid, "10", "0.03")]);
+        book.apply(&[free(dated(), Side::Bid, "10", "0.03")]);
         let total = book
             .total(in_ccy(Ccy::Btc), |_| None)
             .expect("a flat book needs no mark");
@@ -1472,8 +1472,8 @@ mod tests {
     fn a_coin_pnl_converts_at_the_index() {
         let mut book = book();
         book.apply(&[
-            free(call(), Side::Ask, "10", "0.05"),
-            free(call(), Side::Bid, "10", "0.03"),
+            free(dated(), Side::Ask, "10", "0.05"),
+            free(dated(), Side::Bid, "10", "0.03"),
         ]);
         let coin = book.total(in_ccy(Ccy::Btc), |_| Some(px("0.03"))).unwrap();
         let usd = coin.in_quote(px("60000")).unwrap();
@@ -1486,11 +1486,11 @@ mod tests {
     /// and the sim protect.
     #[test]
     fn the_positions_come_out_in_a_stated_order() {
-        let strikes = ["70000", "60000", "65000"];
+        let prices = ["70000", "60000", "65000"];
         let listed = |order: &[usize]| -> Vec<Inst> {
             let mut book = book();
             for i in order {
-                book.apply(&[free(strike_at(strikes[*i]), Side::Bid, "1", "0.05")]);
+                book.apply(&[free(dated_at(prices[*i]), Side::Bid, "1", "0.05")]);
             }
             book.positions()
                 .into_iter()
@@ -1507,8 +1507,8 @@ mod tests {
 
         // `iter` walks the same map, so it is ordered too.
         let mut book = book();
-        for strike in strikes {
-            book.apply(&[free(strike_at(strike), Side::Bid, "1", "0.05")]);
+        for price in prices {
+            book.apply(&[free(dated_at(price), Side::Bid, "1", "0.05")]);
         }
         let walked: Vec<Inst> = book.iter().map(|position| position.instrument).collect();
         assert_eq!(walked, first);
@@ -1522,14 +1522,14 @@ mod tests {
     #[test]
     fn the_valuation_can_be_a_closure_over_a_registry() {
         let registry: std::collections::HashMap<Inst, Measure> =
-            [(call(), Measure::Linear), (perp(), Measure::Inverse)].into();
+            [(dated(), Measure::Linear), (perp(), Measure::Inverse)].into();
         let mut book = Book::new(move |instrument: &Inst| registry.get(instrument).copied());
         book.apply(&[
-            free(call(), Side::Bid, "10", "0.05"),
+            free(dated(), Side::Bid, "10", "0.05"),
             free(linear_perp(), Side::Bid, "1", "60000"),
         ]);
         assert_eq!(
-            book.position(&call()).unwrap().measure,
+            book.position(&dated()).unwrap().measure,
             Some(Measure::Linear)
         );
         assert_eq!(book.position(&linear_perp()).unwrap().measure, None);
@@ -1550,11 +1550,11 @@ mod tests {
     fn a_burst_is_applied_in_order() {
         let mut in_order = book();
         in_order.apply(&[
-            free(call(), Side::Ask, "10", "0.05"),
-            free(call(), Side::Bid, "10", "0.03"),
-            free(call(), Side::Ask, "10", "0.07"),
+            free(dated(), Side::Ask, "10", "0.05"),
+            free(dated(), Side::Bid, "10", "0.03"),
+            free(dated(), Side::Ask, "10", "0.07"),
         ]);
-        let position = in_order.position(&call()).unwrap();
+        let position = in_order.position(&dated()).unwrap();
         assert_eq!(position.net(), qty("-10"));
         assert_eq!(position.realised(), qty("0.2"));
         assert_eq!(position.entry(), Some(px("0.07")));
@@ -1567,8 +1567,8 @@ mod tests {
     fn a_rebase_moves_the_net_at_the_mark() {
         let mut book = book();
         // A short the fold never saw, found at a mark of 0.04.
-        book.rebase(call(), qty("-2"), Some(px("0.04")));
-        let position = book.position(&call()).unwrap();
+        book.rebase(dated(), qty("-2"), Some(px("0.04")));
+        let position = book.position(&dated()).unwrap();
         assert_eq!(position.net(), qty("-2"));
         assert_eq!(position.entry(), Some(px("0.04")));
         assert_eq!(position.unrealised(px("0.04")), Some(Qty::ZERO));
@@ -1576,15 +1576,15 @@ mod tests {
 
         // The venue then says half of it is gone, at a mark of 0.03: the
         // closed half realises against the mark it was carried at.
-        book.rebase(call(), qty("-1"), Some(px("0.03")));
-        let position = book.position(&call()).unwrap();
+        book.rebase(dated(), qty("-1"), Some(px("0.03")));
+        let position = book.position(&dated()).unwrap();
         assert_eq!(position.net(), qty("-1"));
         assert_eq!(position.realised(), qty("0.01"));
         assert_eq!(book.unvalued(), 0);
 
         // Agreeing is nothing to do.
-        book.rebase(call(), qty("-1"), None);
-        assert_eq!(book.position(&call()).unwrap(), position);
+        book.rebase(dated(), qty("-1"), None);
+        assert_eq!(book.position(&dated()).unwrap(), position);
     }
 
     /// With no mark the net still moves — it is the number that must never
@@ -1608,8 +1608,8 @@ mod tests {
     #[test]
     fn a_restored_book_is_the_book_it_was() {
         let mut before = book();
-        before.apply(&[free(call(), Side::Ask, "2", "0.05")]);
-        before.apply(&[free(call(), Side::Bid, "1", "0.03")]);
+        before.apply(&[free(dated(), Side::Ask, "2", "0.05")]);
+        before.apply(&[free(dated(), Side::Bid, "1", "0.03")]);
         before.apply(&[free(perp(), Side::Bid, "1000", "60000")]);
         before.cashflow(perp(), qty("0.0001"));
         before.rebase(perp(), qty("3000"), None);
@@ -1632,17 +1632,17 @@ mod tests {
         );
         assert_eq!(after.positions(), listed);
         assert_eq!(after.unvalued(), before.unvalued());
-        let call_before = before.position(&call()).unwrap();
-        let call_after = after.position(&call()).unwrap();
+        let call_before = before.position(&dated()).unwrap();
+        let call_after = after.position(&dated()).unwrap();
         assert_eq!(call_after.entry(), call_before.entry());
         assert_eq!(call_after.entry(), Some(px("0.05")));
         assert_eq!(call_after.realised(), qty("0.02"));
 
         let (mut before, mut after) = (before, after);
-        let close = free(call(), Side::Bid, "1", "0.01");
+        let close = free(dated(), Side::Bid, "1", "0.01");
         before.apply(&[close]);
         after.apply(&[close]);
         assert_eq!(after.positions(), before.positions());
-        assert_eq!(after.position(&call()).unwrap().realised(), qty("0.06"));
+        assert_eq!(after.position(&dated()).unwrap().realised(), qty("0.06"));
     }
 }

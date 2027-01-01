@@ -368,10 +368,10 @@ mod tests {
 
     const SEC: u64 = 1_000_000_000;
 
-    /// A call, linear in its premium, and a perp, inverse.
+    /// A dated contract, linear, and a perp, inverse.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
     enum Inst {
-        Call,
+        Dated,
         #[default]
         Perp,
     }
@@ -383,7 +383,7 @@ mod tests {
 
     fn measure(instrument: &Inst) -> Option<Measure> {
         Some(match instrument {
-            Inst::Call => Measure::Linear,
+            Inst::Dated => Measure::Linear,
             Inst::Perp => Measure::Inverse,
         })
     }
@@ -423,8 +423,8 @@ mod tests {
         Inst::Perp
     }
 
-    fn call() -> Inst {
-        Inst::Call
+    fn dated() -> Inst {
+        Inst::Dated
     }
 
     fn reconciler() -> Reconciler {
@@ -480,24 +480,24 @@ mod tests {
     #[test]
     fn a_fold_is_not_judged_before_the_venue_has_spoken() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
-        greeks.apply(&[fill(perp(), Side::Bid, "1000")]);
+        let mut marked = book();
+        marked.apply(&[fill(perp(), Side::Bid, "1000")]);
         assert!(!reconciler.has_heard());
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
-        assert!(reconciler.reconcile(at(60), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
+        assert!(reconciler.reconcile(at(60), &mut marked).is_empty());
         assert_eq!((reconciler.disagreeing(), reconciler.rebased()), (0, 0));
-        assert_eq!(greeks.positions().net(&perp()), qty("1000"), "left alone");
+        assert_eq!(marked.positions().net(&perp()), qty("1000"), "left alone");
 
         reconciler.heard(&holdings(true, &[(perp(), "1000")], at(61)));
         assert!(reconciler.has_heard());
-        assert!(reconciler.reconcile(at(61), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(61), &mut marked).is_empty());
         assert_eq!(reconciler.disagreeing(), 0, "the snapshot agrees");
 
         // A snapshot that does not is a difference from *its* arrival.
         reconciler.heard(&holdings(true, &[], at(62)));
-        assert!(reconciler.reconcile(at(62), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(62), &mut marked).is_empty());
         assert_eq!(reconciler.disagreeing(), 1);
-        let found = reconciler.reconcile(at(67), &mut greeks);
+        let found = reconciler.reconcile(at(67), &mut marked);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].since, at(62));
     }
@@ -507,12 +507,12 @@ mod tests {
     #[test]
     fn a_fold_that_agrees_is_left_alone() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
-        greeks.apply(&[fill(perp(), Side::Bid, "1000")]);
+        let mut marked = book();
+        marked.apply(&[fill(perp(), Side::Bid, "1000")]);
         reconciler.heard(&holdings(false, &[(perp(), "1000")], at(0)));
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
         assert_eq!(reconciler.disagreeing(), 0);
-        assert!(reconciler.reconcile(at(60), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(60), &mut marked).is_empty());
     }
 
     /// A difference inside the grace is the order two messages arrived in,
@@ -521,14 +521,14 @@ mod tests {
     #[test]
     fn a_difference_inside_the_grace_is_not_a_mismatch() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
+        let mut marked = book();
         reconciler.heard(&holdings(false, &[(perp(), "1000")], at(0)));
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
         assert_eq!(reconciler.disagreeing(), 1);
-        assert!(reconciler.reconcile(at(4), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(4), &mut marked).is_empty());
 
-        greeks.apply(&[fill(perp(), Side::Bid, "1000")]);
-        assert!(reconciler.reconcile(at(4), &mut greeks).is_empty());
+        marked.apply(&[fill(perp(), Side::Bid, "1000")]);
+        assert!(reconciler.reconcile(at(4), &mut marked).is_empty());
         assert_eq!(reconciler.disagreeing(), 0, "caught up");
         assert_eq!(reconciler.rebased(), 0);
     }
@@ -539,11 +539,11 @@ mod tests {
     #[test]
     fn past_the_grace_the_fold_is_re_based_on_the_venue() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
+        let mut marked = book();
         // A position the account held before this process started.
         reconciler.heard(&holdings(true, &[(perp(), "-3000")], at(0)));
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
-        let found = reconciler.reconcile(at(5), &mut greeks);
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
+        let found = reconciler.reconcile(at(5), &mut marked);
         assert_eq!(
             found,
             [Mismatch {
@@ -553,10 +553,10 @@ mod tests {
                 since: at(0),
             }]
         );
-        assert_eq!(greeks.positions().net(&perp()), qty("-3000"));
-        assert_eq!(greeks.positions().unvalued(), 0, "booked at the mark");
+        assert_eq!(marked.positions().net(&perp()), qty("-3000"));
+        assert_eq!(marked.positions().unvalued(), 0, "booked at the mark");
         assert!(
-            reconciler.reconcile(at(6), &mut greeks).is_empty(),
+            reconciler.reconcile(at(6), &mut marked).is_empty(),
             "and it agrees now"
         );
         assert_eq!(reconciler.rebased(), 1);
@@ -564,22 +564,22 @@ mod tests {
 
     /// Mismatches come out in instrument order, each once, whichever side
     /// holds the instrument — so a replay re-bases in the order the run did.
-    /// The call is only the fold's and the perp only the venue's, and the
+    /// The dated one is only the fold's and the perp only the venue's, and the
     /// perp was seen disagreeing first.
     #[test]
     fn mismatches_come_out_in_instrument_order_once_each() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
+        let mut marked = book();
         reconciler.heard(&holdings(true, &[(perp(), "-3000")], at(0)));
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
-        greeks.apply(&[fill(call(), Side::Bid, "10")]);
-        assert!(reconciler.reconcile(at(1), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
+        marked.apply(&[fill(dated(), Side::Bid, "10")]);
+        assert!(reconciler.reconcile(at(1), &mut marked).is_empty());
         let found: Vec<Inst> = reconciler
-            .reconcile(at(6), &mut greeks)
+            .reconcile(at(6), &mut marked)
             .iter()
             .map(|mismatch| mismatch.instrument)
             .collect();
-        assert_eq!(found, [call(), perp()]);
+        assert_eq!(found, [dated(), perp()]);
     }
 
     /// The merge the walk is built on: two ordered walks with no repeats,
@@ -605,12 +605,12 @@ mod tests {
         let mut reconciler = Reconciler::new(Config {
             grace: std::time::Duration::MAX,
         });
-        let mut greeks = book();
+        let mut marked = book();
         reconciler.heard(&holdings(true, &[(perp(), "-3000")], at(0)));
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
-        assert!(reconciler.reconcile(NanoTime::MAX, &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
+        assert!(reconciler.reconcile(NanoTime::MAX, &mut marked).is_empty());
         assert_eq!((reconciler.disagreeing(), reconciler.rebased()), (1, 0));
-        assert_eq!(greeks.positions().net(&perp()), Qty::ZERO, "left alone");
+        assert_eq!(marked.positions().net(&perp()), Qty::ZERO, "left alone");
     }
 
     /// The next deadline is the earliest standing difference's
@@ -619,23 +619,27 @@ mod tests {
     #[test]
     fn the_next_deadline_is_the_earliest_grace_to_run_out() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
+        let mut marked = book();
         assert_eq!(reconciler.next_deadline(at(0)), None, "nothing heard");
         reconciler.heard(&holdings(true, &[(perp(), "-3000")], at(0)));
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
-        greeks.apply(&[fill(call(), Side::Bid, "10")]);
-        assert!(reconciler.reconcile(at(2), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
+        marked.apply(&[fill(dated(), Side::Bid, "10")]);
+        assert!(reconciler.reconcile(at(2), &mut marked).is_empty());
         assert_eq!(reconciler.next_deadline(at(2)), Some(at(5)));
 
         // A nanosecond before it, nothing is due; at it, the perp is.
         let early = NanoTime::new(u64::from(at(5)) - 1);
-        assert!(reconciler.reconcile(early, &mut greeks).is_empty());
-        let found = reconciler.reconcile(at(5), &mut greeks);
+        assert!(reconciler.reconcile(early, &mut marked).is_empty());
+        let found = reconciler.reconcile(at(5), &mut marked);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].instrument, perp());
-        assert_eq!(reconciler.next_deadline(at(5)), Some(at(7)), "the call");
+        assert_eq!(
+            reconciler.next_deadline(at(5)),
+            Some(at(7)),
+            "the dated one"
+        );
 
-        assert_eq!(reconciler.reconcile(at(7), &mut greeks).len(), 1);
+        assert_eq!(reconciler.reconcile(at(7), &mut marked).len(), 1);
         assert_eq!(reconciler.next_deadline(at(7)), None, "all agree");
     }
 
@@ -645,9 +649,9 @@ mod tests {
         let mut reconciler = Reconciler::new(Config {
             grace: std::time::Duration::MAX,
         });
-        let mut greeks = book();
+        let mut marked = book();
         reconciler.heard(&holdings(true, &[(perp(), "-3000")], at(1)));
-        assert!(reconciler.reconcile(at(1), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(1), &mut marked).is_empty());
         assert_eq!(reconciler.disagreeing(), 1);
         assert_eq!(reconciler.next_deadline(at(1)), None);
     }
@@ -658,22 +662,22 @@ mod tests {
     #[test]
     fn a_snapshot_flattens_what_it_does_not_name() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
-        greeks.apply(&[fill(perp(), Side::Bid, "1000")]);
+        let mut marked = book();
+        marked.apply(&[fill(perp(), Side::Bid, "1000")]);
         reconciler.heard(&holdings(false, &[(perp(), "1000")], at(0)));
         // The session drops; the new one's snapshot lists nothing.
         reconciler.heard(&holdings(true, &[], at(1)));
         assert_eq!(reconciler.venue(&perp()), Qty::ZERO);
-        reconciler.reconcile(at(1), &mut greeks);
-        let found = reconciler.reconcile(at(6), &mut greeks);
+        reconciler.reconcile(at(1), &mut marked);
+        let found = reconciler.reconcile(at(6), &mut marked);
         assert_eq!(found.len(), 1);
-        assert!(greeks.positions().position(&perp()).unwrap().is_flat());
+        assert!(marked.positions().position(&perp()).unwrap().is_flat());
 
         // An update names only what changed.
         reconciler.heard(&holdings(false, &[(perp(), "10")], at(7)));
-        reconciler.heard(&holdings(false, &[(call(), "-1")], at(7)));
+        reconciler.heard(&holdings(false, &[(dated(), "-1")], at(7)));
         assert_eq!(reconciler.venue(&perp()), qty("10"));
-        assert_eq!(reconciler.venue(&call()), qty("-1"));
+        assert_eq!(reconciler.venue(&dated()), qty("-1"));
     }
 
     /// A settlement is the venue saying the position is over, whether or not
@@ -681,15 +685,15 @@ mod tests {
     #[test]
     fn a_settlement_ends_the_venues_position_too() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
-        let short = fill(call(), Side::Ask, "1");
-        greeks.apply(&[short]);
-        reconciler.heard(&holdings(false, &[(call(), "-1")], at(0)));
-        let delivery = fill(call(), Side::Bid, "1");
-        greeks.apply(&[delivery]);
+        let mut marked = book();
+        let short = fill(dated(), Side::Ask, "1");
+        marked.apply(&[short]);
+        reconciler.heard(&holdings(false, &[(dated(), "-1")], at(0)));
+        let delivery = fill(dated(), Side::Bid, "1");
+        marked.apply(&[delivery]);
         reconciler.settled(&[delivery]);
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
-        assert!(reconciler.reconcile(at(60), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
+        assert!(reconciler.reconcile(at(60), &mut marked).is_empty());
         assert_eq!(reconciler.disagreeing(), 0);
     }
 
@@ -698,18 +702,18 @@ mod tests {
     #[test]
     fn a_difference_that_comes_back_starts_again() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
+        let mut marked = book();
         reconciler.heard(&holdings(false, &[(perp(), "10")], at(0)));
-        reconciler.reconcile(at(0), &mut greeks);
+        reconciler.reconcile(at(0), &mut marked);
         reconciler.heard(&holdings(false, &[(perp(), "0")], at(3)));
-        reconciler.reconcile(at(3), &mut greeks);
+        reconciler.reconcile(at(3), &mut marked);
         reconciler.heard(&holdings(false, &[(perp(), "10")], at(4)));
-        assert!(reconciler.reconcile(at(4), &mut greeks).is_empty());
+        assert!(reconciler.reconcile(at(4), &mut marked).is_empty());
         assert!(
-            reconciler.reconcile(at(6), &mut greeks).is_empty(),
+            reconciler.reconcile(at(6), &mut marked).is_empty(),
             "five seconds from the first sighting, two from this one"
         );
-        assert_eq!(reconciler.reconcile(at(9), &mut greeks).len(), 1);
+        assert_eq!(reconciler.reconcile(at(9), &mut marked).len(), 1);
     }
 
     /// An update that is not the whole book speaks only for what it names.
@@ -721,33 +725,33 @@ mod tests {
     #[test]
     fn an_update_before_the_snapshot_judges_only_what_it_names() {
         let mut reconciler = reconciler();
-        let mut greeks = book();
+        let mut marked = book();
         // The carry restored across the restart: three lots of the perp.
-        greeks.apply(&[fill(perp(), Side::Bid, "3")]);
-        // The venue's user-data stream delivers an update on the call
+        marked.apply(&[fill(perp(), Side::Bid, "3")]);
+        // The venue's user-data stream delivers an update on the dated one
         // before its snapshot answers: it holds one the fold does not.
-        reconciler.heard(&holdings(false, &[(call(), "-1")], at(0)));
+        reconciler.heard(&holdings(false, &[(dated(), "-1")], at(0)));
         assert!(reconciler.has_heard());
-        assert!(reconciler.reconcile(at(0), &mut greeks).is_empty());
-        assert_eq!(reconciler.disagreeing(), 1, "the call, and only the call");
+        assert!(reconciler.reconcile(at(0), &mut marked).is_empty());
+        assert_eq!(reconciler.disagreeing(), 1, "the dated one, and only it");
 
-        let found = reconciler.reconcile(at(5), &mut greeks);
+        let found = reconciler.reconcile(at(5), &mut marked);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].instrument, call());
+        assert_eq!(found[0].instrument, dated());
         assert_eq!(
-            greeks.positions().net(&perp()),
+            marked.positions().net(&perp()),
             qty("3"),
             "the carry stands"
         );
-        assert_eq!(greeks.positions().net(&call()), qty("-1"));
+        assert_eq!(marked.positions().net(&dated()), qty("-1"));
 
         // The snapshot lands and names the carry: nothing disagrees.
-        reconciler.heard(&holdings(true, &[(perp(), "3"), (call(), "-1")], at(6)));
-        assert!(reconciler.reconcile(at(6), &mut greeks).is_empty());
+        reconciler.heard(&holdings(true, &[(perp(), "3"), (dated(), "-1")], at(6)));
+        assert!(reconciler.reconcile(at(6), &mut marked).is_empty());
         assert_eq!(reconciler.disagreeing(), 0);
         // And from here a whole snapshot's silence is flat, as ever.
-        reconciler.heard(&holdings(true, &[(call(), "-1")], at(7)));
-        reconciler.reconcile(at(7), &mut greeks);
+        reconciler.heard(&holdings(true, &[(dated(), "-1")], at(7)));
+        reconciler.reconcile(at(7), &mut marked);
         assert_eq!(reconciler.disagreeing(), 1, "the perp, now in question");
 
         // A settlement before any snapshot speaks for its instrument too:
@@ -755,11 +759,11 @@ mod tests {
         let mut reconciler = Reconciler::new(Config {
             grace: std::time::Duration::from_secs(5),
         });
-        let mut greeks = book();
-        greeks.apply(&[fill(perp(), Side::Bid, "3")]);
+        let mut marked = book();
+        marked.apply(&[fill(perp(), Side::Bid, "3")]);
         reconciler.settled(&[fill(perp(), Side::Ask, "3")]);
         assert!(reconciler.has_heard());
-        reconciler.reconcile(at(0), &mut greeks);
+        reconciler.reconcile(at(0), &mut marked);
         assert_eq!(
             reconciler.disagreeing(),
             1,
