@@ -254,8 +254,13 @@ impl<I: Instrument + 'static> Session<I> {
 ///   is what is left showing on the order (FIX `LeavesQty`) and `filled` what
 ///   has filled on it in all (`CumQty`). Each execution is sent **once**: the
 ///   position fold books every fill it is handed, so a repeat is a double
-///   count. [`ExecId`](crate::trading::execution::exec_id::ExecId) names it
-///   for the caller's audit; nothing in this layer reads it, or
+///   count. A caller whose venue or session may replay executions anyway —
+///   on a reconnect, after a gap — can opt into
+///   [`FillDedupe`](crate::trading::execution::dedupe::FillDedupe) on the
+///   fills before any reader folds them; it keys on the
+///   [`ExecId`](crate::trading::execution::exec_id::ExecId) and remembers a
+///   caller-named number of executions. Without it, nothing in this layer
+///   reads the exec id, or
 ///   [`liquidity`](crate::trading::execution::order::Fill::liquidity) — report
 ///   what the venue says.
 /// - **`Cancelled` or `Expired`** retires the order whatever was asked — the
