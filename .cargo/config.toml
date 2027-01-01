@@ -8,3 +8,18 @@
 [alias]
 lint     = "clippy --workspace --all-targets -- -D warnings"
 lint-all = "clippy --workspace --all-targets --all-features -- -D warnings"
+
+# The libzmq that `zmq-sys` vendors (`zeromq-src` 0.2.x) is compiled without the
+# `HAVE_POSIX_MEMALIGN` that libzmq's own build system detects. Its command
+# queue then uses plain `malloc` (16-byte aligned) for a struct declared
+# 64-byte aligned, so a compiler targeting AVX emits aligned 32-byte moves that
+# SIGSEGV. Ubuntu 26.04's amd64v3 gcc does that by default, which is what
+# `ubuntu-latest` runs. `ZMQ_CACHELINE_SIZE` is the alignment that path uses.
+#
+# Scoped per target because Windows has no `posix_memalign`. Cargo does not let
+# `[env]` override a variable already set, so if you export either of these
+# yourself, carry the defines across. Drop this once `zmq-sys` moves to a
+# `zeromq-src` that sets them.
+[env]
+CXXFLAGS_x86_64_unknown_linux_gnu = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64"
+CXXFLAGS_aarch64_unknown_linux_gnu = "-DHAVE_POSIX_MEMALIGN=1 -DZMQ_CACHELINE_SIZE=64"

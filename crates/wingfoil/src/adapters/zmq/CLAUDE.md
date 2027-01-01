@@ -93,6 +93,12 @@ zmq_sub::<Vec<u8>>(&g, RunMode::RealTime, ("quotes", EtcdRegistry::new(conn)))?;
   integration test proves current Rust/Python interoperability.
 - No locks on the graph path: the subscriber thread talks to the graph only
   through `ChannelSender`.
+- **The vendored libzmq needs `HAVE_POSIX_MEMALIGN`, set in the root
+  `.cargo/config.toml`.** Without it libzmq's command queue is under-aligned
+  and a build targeting AVX (Ubuntu 26.04's amd64v3 gcc does by default)
+  SIGSEGVs in `ypipe_t::write`, usually on socket close. Cargo config does not
+  travel with a published crate, so a downstream build on such a compiler has
+  to set the same `CXXFLAGS` itself.
 
 ## Deviations from legacy
 
