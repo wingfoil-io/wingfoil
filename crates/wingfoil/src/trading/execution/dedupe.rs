@@ -10,6 +10,20 @@
 //! anything: without the filter, nothing in this layer reads
 //! [`ExecId`] at all.
 //!
+//! # Filter the reports, not only the fills
+//!
+//! The place to put it is on the reports, before the session hands them
+//! out: [`filter_reports`](FillDedupe::filter_reports) withholds a
+//! repeated fill and passes every other report — ack, reject, cancel,
+//! expiry, trigger — through untouched, so the OMS and the algos, which
+//! read `session.reports`, and the book and reconciler downstream of it
+//! all see the same executions, once. Filtering only the fills a caller
+//! folds (what `session.fills()` hands out) is a partial fix: the book
+//! is protected and the OMS is not, and a replayed fill still lands on
+//! the slot it names. [`filter`](FillDedupe::filter) and
+//! [`admit`](FillDedupe::admit) remain for a caller who genuinely holds
+//! fills alone and no reports.
+//!
 //! # What counts as the same execution
 //!
 //! The key is `(instrument, exec_id)`. The instrument is in the key because
@@ -72,6 +86,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::Burst;
+use crate::trading::execution::edge::Report;
 use crate::trading::execution::exec_id::ExecId;
 use crate::trading::execution::order::{Fill, Instrument};
 use crate::trading::market::{Px, Qty, Side};
@@ -94,9 +109,12 @@ struct Sighted {
 /// the caller's.
 ///
 /// Pure, like [`Book`](crate::trading::execution::position::Book): no
-/// graph, no clock, no I/O. The caller holds it where the fills arrive
-/// and hands each burst through [`filter`](Self::filter) — or each fill
-/// through [`admit`](Self::admit), where fills arrive one at a time.
+/// graph, no clock, no I/O. The caller holds it where the reports
+/// arrive and hands each burst through
+/// [`filter_reports`](Self::filter_reports) before the session hands
+/// them out, so every reader of the reports sees the same executions
+/// once. [`filter`](Self::filter) and [`admit`](Self::admit) are the
+/// same judgement for a caller who holds fills alone.
 ///
 /// No `Default`: a filter that remembered nothing would pass every repeat
 /// while looking wired in, so the capacity is always named.
@@ -135,7 +153,32 @@ impl<I: Instrument> FillDedupe<I> {
         }
     }
 
+    /// The reports of one burst with repeated fills withheld, in burst
+    /// order: every non-fill report passes through untouched.
+    ///
+    /// This is the entry point to wire in. Call it on each burst of
+    /// reports, in arrival order, before the session hands them out —
+    /// the OMS and the algos read `session.reports`, not the fills
+    /// alone, so filtering there is what keeps a replayed execution
+    /// from every reader at once: OMS, algo, book and reconciler alike.
+    /// Filtering only the fills leaves the OMS reading the replay.
+    pub fn filter_reports(&mut self, reports: &[Report<I>]) -> Burst<Report<I>> {
+        reports
+            .iter()
+            .filter(|report| match report {
+                Report::Fill(fill) => self.admit(fill),
+                _ => true,
+            })
+            .copied()
+            .collect()
+    }
+
     /// The fills of one burst that are not repeats, in burst order.
+    ///
+    /// For a caller who holds fills alone. A caller holding the reports
+    /// wants [`filter_reports`](Self::filter_reports): this, applied to
+    /// `session.fills()`, protects the fold and leaves the OMS and the
+    /// algos reading the replay off `session.reports`.
     ///
     /// Call it on every burst, in arrival order, before any reader sees
     /// the fills: a repeat inside the burst it first arrived in is
@@ -223,6 +266,7 @@ impl<I: Instrument> FillDedupe<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trading::execution::edge::{Ack, Reject, Retired};
     use crate::trading::execution::order::{ClientOrderId, Liquidity};
 
     /// A venue listing tickers by number.
@@ -412,5 +456,36 @@ mod tests {
         assert!(dedupe.admit(&buy(A, "")));
         assert_eq!(dedupe.dropped(), 1);
         assert_eq!(dedupe.len(), 1);
+    }
+
+    /// On the reports, a repeated fill is withheld and everything else
+    /// passes untouched, in order — ack, reject, cancel, expiry and
+    /// trigger alike, however often they repeat. This is the wiring
+    /// that protects the OMS and the algos, which read the reports and
+    /// not the fills alone.
+    #[test]
+    fn filter_reports_withholds_only_the_repeated_fill() {
+        let ack = Report::Ack(Ack {
+            order: ClientOrderId(1),
+            ..Ack::default()
+        });
+        let reject = Report::Reject(Reject::default());
+        let cancelled = Report::Cancelled(Retired::default());
+        let expired = Report::Expired(Retired::default());
+        let triggered = Report::Triggered(Default::default());
+        let fill = Report::Fill(buy(A, "e1"));
+        let mut dedupe = FillDedupe::new(16);
+        let burst = [ack, fill, reject, cancelled, expired, triggered];
+        assert_eq!(dedupe.filter_reports(&burst).as_slice(), &burst);
+        // The replay: the fill is gone, the rest come through again
+        // exactly as sent — they are not executions and are never
+        // remembered.
+        assert_eq!(
+            dedupe.filter_reports(&burst).as_slice(),
+            &[ack, reject, cancelled, expired, triggered]
+        );
+        assert_eq!(dedupe.dropped(), 1);
+        assert_eq!(dedupe.conflicts(), 0);
+        assert_eq!(dedupe.len(), 1, "only the execution is remembered");
     }
 }

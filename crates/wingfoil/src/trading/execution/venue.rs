@@ -257,7 +257,12 @@ impl<I: Instrument + 'static> Session<I> {
 ///   count. A caller whose venue or session may replay executions anyway —
 ///   on a reconnect, after a gap — can opt into
 ///   [`FillDedupe`](crate::trading::execution::dedupe::FillDedupe) on the
-///   fills before any reader folds them; it keys on the
+///   reports, before the session hands them out
+///   ([`filter_reports`](crate::trading::execution::dedupe::FillDedupe::filter_reports),
+///   which passes non-fills through untouched), so the OMS, the algos,
+///   the book and the reconciler all see each execution once; filtering
+///   only the fills would leave the OMS and the algos, which read
+///   [`Session::reports`], reading the replay. It keys on the
 ///   [`ExecId`](crate::trading::execution::exec_id::ExecId) and remembers a
 ///   caller-named number of executions. Without it, nothing in this layer
 ///   reads the exec id, or

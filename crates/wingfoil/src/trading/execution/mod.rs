@@ -34,7 +34,8 @@
 //!   inverse) handed in by the caller; wired in a graph through
 //!   `PositionOps`.
 //! - [`dedupe`] — `FillDedupe<I>`, the opt-in filter a caller whose venue
-//!   may replay executions puts on the fills before any reader folds them:
+//!   may replay executions puts on the reports before the session
+//!   hands them out:
 //!   a bounded memory of `(instrument, exec_id)`, oldest forgotten first.
 //! - [`reconcile`] — `Reconciler<I>`: a position [`Fold`](reconcile::Fold)
 //!   read against the venue's holdings, and re-based on it past a grace;
