@@ -105,9 +105,11 @@
 //!
 //! # What a caller spaces
 //!
-//! Two crosses on one instrument are the OMS's `Config::retake` apart. A
-//! TWAP interval shorter than that is paced by the OMS, not the schedule,
-//! and a clip due inside the retake waits for it.
+//! The OMS spaces crosses on one instrument by
+//! [`Config::retake`](crate::trading::execution::oms::Config::retake).
+//! A later [`Style::Twap`] clip can replace a held cross, and at `by` the
+//! parent withdraws what is left. [`Progress::clips`] counts the crosses
+//! the parent decided, even those the OMS never sent.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -133,6 +135,10 @@ pub use node::{AlgoOp, AlgoOps};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Style {
     /// `clips` crosses, evenly spaced up to the deadline.
+    ///
+    /// Allow at least [`Config::retake`](crate::trading::execution::oms::Config::retake)
+    /// for each interval `(by − start) / clips`. With closer spacing the
+    /// parent can [lapse](Status::Lapsed) before the OMS sends a held clip.
     Twap {
         /// How many.
         clips: u32,

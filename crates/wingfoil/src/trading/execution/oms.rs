@@ -691,6 +691,11 @@ pub struct Config {
     /// that a book still outside its outer band is not left there: the
     /// strategy's own sweep is the natural scale.
     ///
+    /// [`Config::unmetered`] still spaces crosses one second apart. A
+    /// [`Style::Twap`](crate::trading::execution::algo::Style::Twap) parent
+    /// with one second to run can therefore send at most one cross before
+    /// its deadline, however many clips it schedules.
+    ///
     /// Off is `Duration::ZERO`: crosses are not spaced. `Duration::MAX` is
     /// the other end — one cross per instrument for the life of the OMS.
     pub retake: Duration,
