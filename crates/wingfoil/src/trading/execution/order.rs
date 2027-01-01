@@ -12,7 +12,7 @@
 //! # The instrument is a type parameter
 //!
 //! [`Order`] and [`Fill`] name what they trade as an `I` of the caller's
-//! choosing — an options spec, an equity ticker id, a futures contract. It
+//! choosing — a contract spec, an equity ticker id, a futures contract. It
 //! must be `Copy` to keep the vocabulary a plain value (see below), and
 //! `Default` for the `Burst` placeholder; nothing here reads it.
 //!
@@ -398,7 +398,7 @@ pub struct Fill<I> {
     /// Fee charged on this execution, as an *amount* — not a price.
     ///
     /// `Qty` rather than `Px` because a fee is a quantity of currency: it is
-    /// added to a cash balance, never compared with a price or a strike, and
+    /// added to a cash balance, never compared with a price, and
     /// typing it as a price invites exactly that arithmetic. The currency is
     /// the instrument's settlement currency and is not carried as a field: a
     /// separate field could only ever disagree with the instrument.
