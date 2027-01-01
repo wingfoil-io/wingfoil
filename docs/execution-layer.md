@@ -511,6 +511,7 @@ module path, as in `use wingfoil::trading::execution::oms::OmsLoopOps;`.
 | `execution::rate_limit` | `OrderRate`, `Terms`, `Ratio`, `Bucket` |
 | `execution::algo` | `Parent`, `Style`, `Progress`, `Algos`, `AlgoOps` |
 | `execution::venue` | `Venue`, `Session` |
+| `execution::dedupe` | `FillDedupe` |
 | `execution::ceiling` | `Capped`, `Cap`, `Judge`, `Breach` |
 | `execution::fix` | `FixBridge`, `Message`, `ExecReport`, `ClOrdId`, `FixOps` |
 | `execution::position` | `Book`, `Position`, `Measure`, `Pnl`, `total`, `PositionOps` |
@@ -522,9 +523,9 @@ module path, as in `use wingfoil::trading::execution::oms::OmsLoopOps;`.
 
 - The module docs under
   [`trading/execution/`](../crates/wingfoil/src/trading/execution/mod.rs),
-  `oms` first, then `edge`, `order`, `venue`, `position`, `reconcile`,
-  `kill_switch`, `algo`, `fix`, `ceiling`, `rate_limit`, `exec_id` and
-  `testing`. Each node's in-instant order is argued in its `node` module.
+  `oms` first, then `edge`, `order`, `venue`, `dedupe`, `position`,
+  `reconcile`, `kill_switch`, `algo`, `fix`, `ceiling`, `rate_limit`,
+  `exec_id` and `testing`. Each node's in-instant order is argued in its `node` module.
 - [`execution/CLAUDE.md`](../crates/wingfoil/src/trading/execution/CLAUDE.md)
   for the rules a change to the layer must keep.
 - [`market/CLAUDE.md`](../crates/wingfoil/src/trading/market/CLAUDE.md) for
